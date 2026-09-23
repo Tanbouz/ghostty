@@ -81,6 +81,27 @@ pub fn step(self: *Self, s: Step) void {
     };
     defer fbobind.unbind();
 
+    // The viewport covers the screen. A texture of another size needs a
+    // viewport of its own size while this step draws into it, and the
+    // old one back afterwards. Only a texture can have another size, so
+    // the viewport is only read then.
+    var viewport: [4]gl.c.GLint = undefined;
+    const resize_viewport = switch (self.attachments[0].target) {
+        .texture => |t| resize: {
+            gl.glad.context.GetIntegerv.?(gl.c.GL_VIEWPORT, &viewport);
+            break :resize t.width != @as(usize, @intCast(viewport[2])) or
+                t.height != @as(usize, @intCast(viewport[3]));
+        },
+        .target => false,
+    };
+    if (resize_viewport) {
+        const t = self.attachments[0].target.texture;
+        gl.viewport(0, 0, @intCast(t.width), @intCast(t.height)) catch return;
+    }
+    defer if (resize_viewport) {
+        gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]) catch {};
+    };
+
     defer self.step_number += 1;
 
     // If we have a clear color and this is the

@@ -198,8 +198,12 @@ pub fn initShaders(
 
 /// Get the current size of the runtime surface.
 pub fn surfaceSize(self: *const Metal) !struct { width: u32, height: u32 } {
-    const bounds = self.layer.layer.getProperty(graphics.Rect, "bounds");
-    const scale = self.layer.layer.getProperty(f64, "contentsScale");
+    // This runs on every draw, including every display link tick, so it
+    // calls the getters directly: `getProperty` looks up the property by
+    // name through the runtime on every call.
+    const layer = self.layer.layer;
+    const bounds = layer.msgSend(graphics.Rect, objc.sel("bounds"), .{});
+    const scale = layer.msgSend(f64, objc.sel("contentsScale"), .{});
 
     // We need to clamp our runtime surface size to the maximum
     // possible texture size since we can't create a screen buffer (texture)

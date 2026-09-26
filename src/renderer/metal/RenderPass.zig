@@ -67,9 +67,14 @@ pub fn begin(
             .{},
         );
 
-        // Set our color attachment to be our drawable surface.
-        const attachments = objc.Object.fromId(
-            desc.getProperty(?*anyopaque, "colorAttachments"),
+        // Set our color attachment to be our drawable surface. This runs
+        // for every pass of every frame, so the accessors are called
+        // directly rather than looked up by name with `getProperty` and
+        // `setProperty`.
+        const attachments = desc.msgSend(
+            objc.Object,
+            objc.sel("colorAttachments"),
+            .{},
         );
         for (opts.attachments, 0..) |at, i| {
             const attachment = attachments.msgSend(
@@ -78,8 +83,7 @@ pub fn begin(
                 .{@as(c_ulong, i)},
             );
 
-            attachment.setProperty(
-                "loadAction",
+            attachment.msgSend(void, objc.sel("setLoadAction:"), .{
                 @backingInt(@as(
                     mtl.MTLLoadAction,
                     if (at.clear_color != null)
@@ -87,23 +91,25 @@ pub fn begin(
                     else
                         .load,
                 )),
-            );
-            attachment.setProperty(
-                "storeAction",
-                @backingInt(mtl.MTLStoreAction.store),
-            );
-            attachment.setProperty("texture", switch (at.target) {
-                .texture => |t| t.texture.value,
-                .target => |t| t.texture.value,
             });
-            if (at.clear_color) |c| attachment.setProperty(
-                "clearColor",
-                mtl.MTLClearColor{
+            attachment.msgSend(void, objc.sel("setStoreAction:"), .{
+                @backingInt(mtl.MTLStoreAction.store),
+            });
+            attachment.msgSend(void, objc.sel("setTexture:"), .{
+                switch (at.target) {
+                    .texture => |t| t.texture.value,
+                    .target => |t| t.texture.value,
+                },
+            });
+            if (at.clear_color) |c| attachment.msgSend(
+                void,
+                objc.sel("setClearColor:"),
+                .{mtl.MTLClearColor{
                     .red = c[0],
                     .green = c[1],
                     .blue = c[2],
                     .alpha = c[3],
-                },
+                }},
             );
         }
 

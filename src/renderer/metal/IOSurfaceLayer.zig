@@ -85,7 +85,7 @@ pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface) !void {
 ///
 /// Does not ensure this happens on the main thread.
 pub inline fn setSurfaceSync(self: *IOSurfaceLayer, surface: *IOSurface) void {
-    self.layer.setProperty("contents", surface);
+    self.layer.msgSend(void, objc.sel("setContents:"), .{surface});
 }
 
 const SetSurfaceBlock = objc.Block(struct {
@@ -107,8 +107,10 @@ fn setSurfaceCallback(
     // asynchronously drawn frames can sometimes finish just after
     // a synchronously drawn frame during a resize, and if we don't
     // discard the improperly sized surface it creates jank.
-    const bounds = layer.getProperty(macos.graphics.Rect, "bounds");
-    const scale = layer.getProperty(f64, "contentsScale");
+    // Called for every presented frame, so the accessors are called
+    // directly rather than looked up by name with `getProperty`.
+    const bounds = layer.msgSend(macos.graphics.Rect, objc.sel("bounds"), .{});
+    const scale = layer.msgSend(f64, objc.sel("contentsScale"), .{});
     const width: usize = @intFromFloat(bounds.size.width * scale);
     const height: usize = @intFromFloat(bounds.size.height * scale);
     if (width != surface.getWidth() or height != surface.getHeight()) {
@@ -119,7 +121,7 @@ fn setSurfaceCallback(
         return;
     }
 
-    layer.setProperty("contents", surface);
+    layer.msgSend(void, objc.sel("setContents:"), .{surface});
 }
 
 pub const DisplayCallback = ?*align(8) const fn (?*anyopaque) void;

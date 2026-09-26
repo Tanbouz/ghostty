@@ -71,7 +71,7 @@ fn bufferCompleted(
     const buffer = objc.Object.fromId(buffer_id);
 
     // Get our command buffer status to pass back to the generic renderer.
-    const status = buffer.getProperty(mtl.MTLCommandBufferStatus, "status");
+    const status = buffer.msgSend(mtl.MTLCommandBufferStatus, objc.sel("status"), .{});
     const health: Health = switch (status) {
         .@"error" => .unhealthy,
         else => .healthy,

@@ -303,6 +303,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// format.
         custom_shader_stages_config: usize = 0,
 
+        /// When the cursor last moved or changed, for
+        /// the `cursor-fps` option of `custom-shader`.
+        custom_shader_cursor_changed: ?std.Io.Timestamp = null,
+
         /// When the cursor left the previous cursor of the custom shader
         /// uniforms.
         custom_shader_cursor_left: ?std.Io.Timestamp = null,
@@ -1355,6 +1359,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .refresh_interval_ns = self.refresh_interval_ns,
                 .focused = self.focused,
                 .animation = self.config.custom_shader_animation,
+                .cursor_changed = self.custom_shader_cursor_changed,
             };
         }
 
@@ -1388,7 +1393,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             var soonest: i96 = std.math.maxInt(i96);
             for (stages, 0..) |stage, i| {
-                const due_in = schedule.dueInNs(
+                const due_in = schedule.wakeInNs(
                     self.customShaderOptions(i),
                     stage.last_run,
                 );
@@ -1664,16 +1669,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return false;
         }
 
-        /// Whether the render thread should resync the display link after a
-        /// draw. Sync draws come from the main thread, which must never
-        /// touch the display link.
-        fn displayLinkNeedsSync(self: *const Self, sync: bool) bool {
+        /// A timer draw may need to restart the display link when
+        /// `cursor-fps` expires. Sync draws come from the main thread,
+        /// which must never touch the display link.
+        fn displayLinkNeedsSync(self: *const Self, sync: bool, drew: bool) bool {
             if (comptime DisplayLink == void) return false;
-            if (sync) return false;
+            if (sync or self.display_link == null) return false;
 
             // Only stop on a refresh with nothing to draw. More cells
             // may come before then, and restarting the link is expensive.
-            return self.hasVsync() and !self.displayLinkWanted();
+            if (self.hasVsync()) return !drew and !self.displayLinkWanted();
+
+            // Ask for a start only once. It can fail, such as in a locked
+            // session, and the timer would ask again on every frame. New
+            // cells or a focus change still try again.
+            return !self.display_link.?.runRequested() and self.displayLinkWanted();
         }
 
         /// Set the new font grid.
@@ -2191,7 +2201,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (animation_only and
                 self.shaders.post_pipelines.len > 0 and
                 first_stage >= self.shaders.post_pipelines.len)
-                return self.displayLinkNeedsSync(sync);
+                return self.displayLinkNeedsSync(sync, false);
 
             if (!needs_redraw) {
                 // Ask our caller to resync the display link once the draw
@@ -2476,7 +2486,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
-            return false;
+            return animation_only and self.displayLinkNeedsSync(sync, true);
         }
 
         // Callback from the graphics API when a frame is completed.
@@ -2953,6 +2963,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     !std.meta.eql(cursor_color, uniforms.current_cursor_color);
 
                 if (cursor_changed) {
+                    self.custom_shader_cursor_changed = now;
                     uniforms.changeCursor(
                         &self.custom_shader_cursor_left,
                         now,

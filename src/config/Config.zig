@@ -3289,6 +3289,7 @@ keybind: Keybinds = .{},
 ///
 ///     custom-shader = path:waves.glsl,fps:30
 ///     custom-shader = crt.glsl
+///     custom-shader = path:cursor.glsl,cursor-fps:60
 ///
 /// A path that itself looks like options, such as a file named `fps:30` or
 /// `a,fps:30.glsl`, must be written as `path:"fps:30"`.
@@ -3315,6 +3316,18 @@ keybind: Keybinds = .{},
 ///     animate too, such as in an unfocused terminal: each change,
 ///     including a new frame of an animated image, runs them once so they
 ///     show it, and nothing else runs them.
+///
+///   * `cursor-fps` - The frame rate to use instead of `fps` for
+///     `cursor-duration` after the cursor moves or changes.
+///     Cursor effects such as trails only animate right after the cursor
+///     changes, so they can run smoothly then and slowly the rest of the
+///     time. With no value (default), `fps` is always used. A value of `0`
+///     is uncapped, like for `fps`.
+///
+///   * `cursor-duration` - How long `cursor-fps` applies after the cursor
+///     moves or changes, such as `500ms` or `2s`, in the same format as
+///     `undo-timeout`. Set it to at least the length of the effect.
+///     Default `1s`.
 ///
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader": CustomShaders = .{},
@@ -5751,7 +5764,7 @@ pub const CustomShaders = struct {
         var list: Self = .{};
         try list.parseCLI(alloc, "a.glsl");
         try list.parseCLI(alloc, "path:?b.glsl, fps:30");
-        try list.parseCLI(alloc, "fps:20,path:\"c, d.glsl\"");
+        try list.parseCLI(alloc, "fps:20,cursor-fps:60,path:\"c, d.glsl\"");
         try list.parseCLI(alloc, "e,f:g.glsl");
         try testing.expectEqual(@as(usize, 4), list.value.items.len);
 
@@ -5761,9 +5774,12 @@ pub const CustomShaders = struct {
 
         try testing.expectEqualStrings("b.glsl", items[1].path.optional);
         try testing.expectEqual(@as(u8, 30), items[1].options.fps);
+        try testing.expectEqual(@as(?u8, null), items[1].options.@"cursor-fps");
 
         try testing.expectEqualStrings("c, d.glsl", items[2].path.required);
         try testing.expectEqual(@as(u8, 20), items[2].options.fps);
+        try testing.expectEqual(@as(?u8, 60), items[2].options.@"cursor-fps");
+        try testing.expectEqual(std.time.ns_per_s, items[2].options.@"cursor-duration".duration);
 
         // A bare path can contain commas and colons.
         try testing.expectEqualStrings("e,f:g.glsl", items[3].path.required);
@@ -5773,6 +5789,7 @@ pub const CustomShaders = struct {
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,fps:300"));
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "fps:30"));
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:,fps:30"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,cursor-duration:2"));
         try testing.expectEqual(@as(usize, 4), list.value.items.len);
 
         // Options without `path:`, or after a misspelled field
@@ -5806,16 +5823,20 @@ pub const CustomShaders = struct {
 
         var list: Self = .{};
         try list.parseCLI(alloc, "a,b.glsl");
-        try list.parseCLI(alloc, "path:?c.glsl, fps:30");
+        try list.parseCLI(alloc, "path:?c.glsl, cursor-fps:60, fps:30");
         try list.parseCLI(alloc, "path:d.glsl,fps:0");
         try list.parseCLI(alloc, "path:\"d,fps:1\"");
+        try list.parseCLI(alloc, "path:f.glsl,cursor-duration:1s500ms");
+        try list.parseCLI(alloc, "path:g.glsl,cursor-duration:0");
         try list.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
         try testing.expectEqualSlices(
             u8,
             "a = a,b.glsl\n" ++
-                "a = path:\"?c.glsl\",fps:30\n" ++
+                "a = path:\"?c.glsl\",fps:30,cursor-fps:60\n" ++
                 "a = d.glsl\n" ++
-                "a = path:\"d,fps:1\"\n",
+                "a = path:\"d,fps:1\"\n" ++
+                "a = path:\"f.glsl\",cursor-duration:1s 500ms\n" ++
+                "a = path:\"g.glsl\",cursor-duration:0\n",
             buf.written(),
         );
     }
@@ -5849,12 +5870,16 @@ pub const CustomShader = struct {
 
     pub const Options = struct {
         fps: u8 = 0,
+        @"cursor-fps": ?u8 = null,
+        @"cursor-duration": Duration = .{ .duration = std.time.ns_per_s },
     };
 
     /// The fields of an entry that names them, see `CustomShaders`.
     const Parsed = struct {
         path: []const u8,
         fps: u8 = 0,
+        @"cursor-fps": ?u8 = null,
+        @"cursor-duration": Duration = .{ .duration = std.time.ns_per_s },
     };
 
     /// Writes the entry the way it's written in the config: a bare path
@@ -5884,7 +5909,10 @@ pub const CustomShader = struct {
             const value = @field(options, name);
             if (!std.meta.eql(value, attrs.defaultValue(field_type).?)) {
                 try writer.print(",{s}:", .{name});
-                switch (@typeInfo(field_type)) {
+                if (field_type == Duration) {
+                    // Zero is written as nothing.
+                    if (value.duration == 0) try writer.writeAll("0") else try value.format(writer);
+                } else switch (@typeInfo(field_type)) {
                     .optional => try writer.print("{d}", .{value.?}),
                     .bool => try writer.print("{}", .{value}),
                     else => try writer.print("{d}", .{value}),

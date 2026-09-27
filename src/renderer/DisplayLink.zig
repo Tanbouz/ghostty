@@ -188,6 +188,12 @@ pub fn setRunning(self: *DisplayLink, running: bool) void {
     if (running != self.link.isRunning()) self.queueSync();
 }
 
+/// Whether `setRunning` last asked the link to run. Unlike `isRunning`,
+/// it's true at once, and stays true if the link can't start.
+pub fn runRequested(self: *const DisplayLink) bool {
+    return self.requested.load(.seq_cst).running;
+}
+
 /// Request that the link be bound to the given CGDirectDisplayID, so
 /// that it follows that display's refresh rate. Never blocks.
 ///

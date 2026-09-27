@@ -27,6 +27,20 @@ focused: bool = true,
 /// `custom-shader-animation`.
 animation: configpkg.CustomShaderAnimation = .true,
 
+/// When the cursor last changed, null if it hasn't.
+cursor_changed: ?Timestamp = null,
+
+/// True within the `cursor-duration` of a shader of a cursor change.
+pub fn cursorActive(self: CustomShaderSchedule, options: Options) bool {
+    return self.cursorRemainingNs(options) > 0;
+}
+
+fn cursorRemainingNs(self: CustomShaderSchedule, options: Options) i96 {
+    const changed = self.cursor_changed orelse return 0;
+    const duration_ns: i96 = options.@"cursor-duration".duration;
+    return duration_ns - changed.durationTo(self.now).nanoseconds;
+}
+
 /// True while the shaders animate: always with `custom-shader-animation =
 /// always`, while the terminal is focused with `true`, and never with
 /// `false`. While they don't, no shader is `due` except one that hasn't
@@ -39,9 +53,12 @@ pub fn animating(self: CustomShaderSchedule) bool {
     };
 }
 
-/// The frame rate cap of a shader, its `fps`. `0` means uncapped.
+/// The frame rate cap of a shader right now: its `cursor-fps` shortly
+/// after the cursor changed, otherwise its `fps`. `0` means uncapped.
 pub fn fps(self: CustomShaderSchedule, options: Options) u8 {
-    _ = self;
+    if (options.@"cursor-fps") |cursor_fps| {
+        if (self.cursorActive(options)) return cursor_fps;
+    }
     return options.fps;
 }
 
@@ -75,6 +92,20 @@ pub fn dueInNs(
     const interval = self.intervalNs(options);
     if (interval == 0) return 0;
     return interval - last.durationTo(self.now).nanoseconds;
+}
+
+/// Wake when the shader is due or its `cursor-fps` expires, whichever
+/// comes first. Its normal rate may then make it due sooner. This only
+/// affects the timer, so an early wake can't run the shader early.
+pub fn wakeInNs(
+    self: CustomShaderSchedule,
+    options: Options,
+    last_run: ?Timestamp,
+) i96 {
+    const due_ns = self.dueInNs(options, last_run);
+    if (options.@"cursor-fps" == null) return due_ns;
+    const remaining = self.cursorRemainingNs(options);
+    return if (remaining > 0) @min(remaining, due_ns) else due_ns;
 }
 
 /// The time to record as the last run of a shader that runs now and last
@@ -141,9 +172,23 @@ fn testSchedule(now_ms: i96) CustomShaderSchedule {
 
 test "fps" {
     const testing = std.testing;
-    const s = testSchedule(0);
-    try testing.expectEqual(30, s.fps(.{ .fps = 30 }));
-    try testing.expectEqual(0, s.fps(.{}));
+    var s = testSchedule(10_000);
+
+    const plain: Options = .{ .fps = 30 };
+    const cursor: Options = .{ .fps = 1, .@"cursor-fps" = 60 };
+    const uncapped: Options = .{};
+
+    // No cursor change.
+    try testing.expectEqual(30, s.fps(plain));
+    try testing.expectEqual(1, s.fps(cursor));
+    try testing.expectEqual(0, s.fps(uncapped));
+
+    // Shortly after a cursor change, and after the duration.
+    s.cursor_changed = at(9_500);
+    try testing.expectEqual(60, s.fps(cursor));
+    try testing.expectEqual(30, s.fps(plain));
+    s.cursor_changed = at(9_000);
+    try testing.expectEqual(1, s.fps(cursor));
 }
 
 test "intervalNs" {
@@ -257,6 +302,36 @@ test "animating" {
     s.animation = .false;
     s.focused = true;
     try testing.expect(!s.animating());
+}
+
+test "wake when cursor-fps expires before the next frame" {
+    const testing = std.testing;
+    var s = testSchedule(0);
+    s.refresh_interval_ns = 6_944_444;
+    s.cursor_changed = s.now;
+    const options: Options = .{
+        .@"cursor-fps" = 1,
+        .@"cursor-duration" = .{ .duration = 100 * std.time.ns_per_ms },
+    };
+
+    // The timer wakes at 100 ms even though the next frame is 1 s away.
+    try testing.expect(!s.everyRefresh(options));
+    try testing.expectEqual(100, s.wakeMs(s.wakeInNs(options, at(0))));
+    s.now = at(99);
+    try testing.expect(!s.due(options, at(0)));
+    s.now = at(100);
+    try testing.expect(s.due(options, at(0)));
+    try testing.expect(s.everyRefresh(options));
+
+    // A slower normal rate resumes without an extra frame at expiry.
+    var slow = options;
+    slow.fps = 1;
+    slow.@"cursor-fps" = 30;
+    s.now = at(0);
+    try testing.expectEqual(34, s.wakeMs(s.wakeInNs(slow, at(0))));
+    s.now = at(100);
+    try testing.expect(!s.due(slow, at(67)));
+    try testing.expectEqual(967, s.wakeMs(s.wakeInNs(slow, at(67))));
 }
 
 test "runTime" {

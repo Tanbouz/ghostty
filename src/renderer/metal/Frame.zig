@@ -77,6 +77,12 @@ fn bufferCompleted(
         else => .healthy,
     };
 
+    if (block.renderer.stats.enabled()) {
+        const start = buffer.msgSend(f64, objc.sel("GPUStartTime"), .{});
+        const end = buffer.msgSend(f64, objc.sel("GPUEndTime"), .{});
+        block.renderer.stats.gpuTime(end - start);
+    }
+
     // If the frame is healthy, present it.
     if (health == .healthy) {
         block.renderer.api.present(

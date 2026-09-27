@@ -22,6 +22,7 @@ const Overlay = @import("Overlay.zig");
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
+const Stats = @import("Stats.zig");
 const CustomShaderSchedule = @import("CustomShaderSchedule.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
@@ -260,6 +261,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// This is separate from `health` because a renderer
         /// can produce healthy frames that the apprt can't present.
         presentation_health: std.atomic.Value(Health) = .{ .raw = .healthy },
+
+        /// Frame statistics, off unless enabled by the environment.
+        stats: Stats = .{},
 
         /// True when we have a graphics context that can create GPU
         /// resources. Creating any GPU resource while this is false is invalid.
@@ -928,6 +932,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             var result: Self = .{
                 .alloc = alloc,
+                .stats = .init(alloc),
                 .config = options.config,
                 .surface_mailbox = options.surface_mailbox,
                 .grid_metrics = font_critical.metrics,
@@ -1641,6 +1646,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const clock = &self.custom_shader_clocks.items[index];
             clock.runs +%= 1;
             clock.last_run = now;
+            self.stats.shaderRun(i);
         }
 
         /// Make `custom_shader_stages` match the loaded custom shaders and
@@ -2312,6 +2318,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // mutex. The display link is synced after the mutex is
             // released. It doesn't need the lock, and this keeps the
             // critical section to just drawing.
+            const start: ?std.Io.Timestamp = if (self.stats.enabled())
+                .now(global.io(), .awake)
+            else
+                null;
+            defer if (start) |t| self.stats.draw(t);
+
             const sync_display_link = locked: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
@@ -2574,6 +2586,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             defer frame_ctx.complete(sync);
+            self.stats.frame();
 
             // The first custom shaders, drawn behind the terminal, each at
             // its own resolution. They don't read the terminal being
@@ -2648,6 +2661,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // background layers is active, the terminal goes straight to
             // the screen.
             if (first_stage <= first_post) {
+                self.stats.terminalPass();
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (last_post != null)
                         .{ .texture = frame.custom_shader_state.?.terminal_texture }
@@ -2809,6 +2823,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             return animation_only and self.displayLinkNeedsSync(sync, true);
+        }
+
+        /// Log the frame statistics, see `Stats`. Called by the renderer
+        /// thread every `stats.interval_ms` when they're enabled.
+        pub fn reportStats(self: *Self) void {
+            self.stats.report(self.shaders.post_pipelines.len, self.focused);
         }
 
         // Callback from the graphics API when a frame is completed.

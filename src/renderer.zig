@@ -68,5 +68,6 @@ test {
     _ = size;
     _ = Thread;
     _ = State;
+    _ = @import("renderer/Stats.zig");
     _ = @import("renderer/CustomShaderSchedule.zig");
 }

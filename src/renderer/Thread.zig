@@ -63,6 +63,11 @@ cursor_h: xev.Timer,
 cursor_c: xev.Completion = .{},
 cursor_c_cancel: xev.Completion = .{},
 
+/// The timer that logs the renderer's frame statistics when they're
+/// enabled, see `Stats`.
+stats_h: xev.Timer,
+stats_c: xev.Completion = .{},
+
 /// Incremental scrollback compression scheduling.
 compression: Compression = undefined,
 
@@ -144,6 +149,10 @@ pub fn init(
     var cursor_timer = try xev.Timer.init();
     errdefer cursor_timer.deinit();
 
+    // Setup a timer for reporting frame statistics
+    var stats_h = try xev.Timer.init();
+    errdefer stats_h.deinit();
+
     // The mailbox for messaging this thread
     var mailbox = try Mailbox.create(alloc);
     errdefer mailbox.destroy(alloc);
@@ -157,6 +166,7 @@ pub fn init(
         .render_h = render_h,
         .draw_now = draw_now,
         .cursor_h = cursor_timer,
+        .stats_h = stats_h,
         .surface = surface,
         .renderer = renderer_impl,
         .state = state,
@@ -180,6 +190,7 @@ pub fn deinit(self: *Thread) void {
     self.render_h.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
+    self.stats_h.deinit();
     if (comptime terminalpkg.compression_enabled)
         self.compression.deinit();
     self.loop.deinit();
@@ -249,6 +260,11 @@ fn threadMain_(self: *Thread) !void {
     // Arm the animation timer in case the renderer already needs
     // animation wakes (e.g. custom shaders loaded at startup).
     self.armAnimationTimer();
+
+    // Report frame statistics if they're enabled.
+    if (comptime @hasDecl(rendererpkg.Renderer, "reportStats")) {
+        if (self.renderer.stats.enabled()) self.armStatsTimer();
+    }
 
     // Run
     log.debug("starting renderer thread", .{});
@@ -649,6 +665,38 @@ fn animationTimerCallback(
             return .disarm;
         },
     }
+}
+
+fn armStatsTimer(self: *Thread) void {
+    self.stats_h.run(
+        &self.loop,
+        &self.stats_c,
+        self.renderer.stats.interval_ms,
+        Thread,
+        self,
+        statsTimerCallback,
+    );
+}
+
+fn statsTimerCallback(
+    self_: ?*Thread,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    _ = r catch |err| switch (err) {
+        error.Canceled => return .disarm,
+        else => unreachable,
+    };
+    const t: *Thread = self_ orelse {
+        // This shouldn't happen so we log it.
+        log.warn("stats callback fired without data set", .{});
+        return .disarm;
+    };
+
+    t.renderer.reportStats();
+    t.armStatsTimer();
+    return .disarm;
 }
 
 fn cursorTimerCallback(

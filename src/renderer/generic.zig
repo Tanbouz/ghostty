@@ -311,6 +311,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// uniforms.
         custom_shader_cursor_left: ?std.Io.Timestamp = null,
 
+        /// When the terminal last had activity, for `custom-shader-idle`.
+        /// Null until the first frame update, which counts as activity.
+        custom_shader_activity: ?std.Io.Timestamp = null,
+
         /// Our shader pipelines.
         shaders: Shaders,
 
@@ -777,6 +781,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             background_blur: configpkg.Config.BackgroundBlur,
             scroll_to_bottom_on_output: bool,
             custom_shader_animation: configpkg.CustomShaderAnimation,
+            custom_shader_idle_ms: u64,
 
             pub fn init(
                 alloc_gpa: Allocator,
@@ -852,6 +857,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .background_blur = config.@"background-blur",
                     .scroll_to_bottom_on_output = config.@"scroll-to-bottom".output,
                     .custom_shader_animation = config.@"custom-shader-animation",
+                    .custom_shader_idle_ms = if (config.@"custom-shader-idle") |idle|
+                        idle.duration / std.time.ns_per_ms
+                    else
+                        0,
                     .arena = arena,
                 };
             }
@@ -1360,6 +1369,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .focused = self.focused,
                 .animation = self.config.custom_shader_animation,
                 .cursor_changed = self.custom_shader_cursor_changed,
+                .activity = self.custom_shader_activity,
+                .idle_ms = self.config.custom_shader_idle_ms,
             };
         }
 
@@ -1522,6 +1533,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Flag that we need to update our custom shaders
             self.custom_shader_focused_changed = true;
+
+            // Regaining focus wakes an idle shader animation. Draws on
+            // the main thread read `custom_shader_activity`, so write it
+            // under the draw mutex.
+            if (focus) {
+                self.draw_mutex.lockUncancelable(global.io());
+                defer self.draw_mutex.unlock(global.io());
+                self.custom_shader_activity = .now(global.io(), .awake);
+            }
 
             self.syncDisplayLink(null, null);
         }
@@ -2247,11 +2267,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If our stored size doesn't match the
             // surface size we need to update it.
             if (size_changed) {
-                self.size.screen = .{
+                var size = self.size;
+                size.screen = .{
                     .width = surface_size.width,
                     .height = surface_size.height,
                 };
-                self.updateScreenSizeUniforms();
+                self.setScreenSizeLocked(size);
             }
 
             // Keep our per-shader stages in step with the shaders and
@@ -2675,6 +2696,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // preparing the background image below fails.
             if (custom_shaders_changed) self.reinitialize_shaders = true;
 
+            // The first custom shaders are only loaded by the next draw,
+            // but the frame update before it already has to give them the
+            // colors and record activity for `custom-shader-idle`. If they
+            // don't load, that draw sets this back.
+            if (config.custom_shaders.value.items.len > 0) self.has_custom_shaders = true;
+
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();
 
@@ -2705,8 +2732,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.draw_mutex.lockUncancelable(global.io());
             defer self.draw_mutex.unlock(global.io());
 
-            self.size = size;
-            self.updateScreenSizeUniforms();
+            self.setScreenSizeLocked(size);
 
             // Some graphics APIs need to manually update their viewport,
             // like OpenGL. Do so here.
@@ -2715,6 +2741,43 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             log.debug("screen size size={}", .{size});
+        }
+
+        /// Either the resize message or a draw can see the new size first.
+        /// Caller must hold the draw mutex.
+        fn setScreenSizeLocked(self: *Self, size: renderer.Size) void {
+            // A resize smaller than a cell can leave both the grid and
+            // cursor unchanged, but still wakes an idle shader animation.
+            if (self.has_custom_shaders and !self.size.screen.equals(size.screen)) {
+                self.custom_shader_activity = .now(global.io(), .awake);
+            }
+            self.size = size;
+            self.updateScreenSizeUniforms();
+        }
+
+        test "pixel resize wakes idle shaders without a grid change" {
+            const testing = std.testing;
+            var r: Self = undefined;
+            r.size = .{
+                .screen = .{ .width = 800, .height = 600 },
+                .cell = .{ .width = 8, .height = 16 },
+                .padding = .{},
+            };
+            r.grid_metrics.cell_width = r.size.cell.width;
+            r.grid_metrics.cell_height = r.size.cell.height;
+            r.cells.size = r.size.grid();
+            r.has_custom_shaders = true;
+            const previous: std.Io.Timestamp = .{ .nanoseconds = -1 };
+            r.custom_shader_activity = previous;
+
+            // Duplicate resize messages must not keep the animation awake.
+            r.setScreenSizeLocked(r.size);
+            try testing.expectEqual(previous, r.custom_shader_activity.?);
+            var size = r.size;
+            size.screen.width += 1;
+            try testing.expectEqual(r.size.grid(), size.grid());
+            r.setScreenSizeLocked(size);
+            try testing.expect(r.custom_shader_activity.?.nanoseconds > previous.nanoseconds);
         }
 
         /// Update uniforms that are based on the screen size.
@@ -2827,6 +2890,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.custom_shader_uniforms.cursor_text = cursor_text;
                 return;
             }
+
+            // Any change to the terminal wakes an idle shader animation.
+            self.custom_shader_activity = .now(global.io(), .awake);
 
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
             const colors: *const terminal.RenderState.Colors = &self.terminal_state.colors;
@@ -2964,6 +3030,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 if (cursor_changed) {
                     self.custom_shader_cursor_changed = now;
+                    // Moving the cursor within its row doesn't make the
+                    // terminal dirty, but it's activity all the same.
+                    self.custom_shader_activity = now;
                     uniforms.changeCursor(
                         &self.custom_shader_cursor_left,
                         now,

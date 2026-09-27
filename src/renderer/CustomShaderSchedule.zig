@@ -30,6 +30,12 @@ animation: configpkg.CustomShaderAnimation = .true,
 /// When the cursor last changed, null if it hasn't.
 cursor_changed: ?Timestamp = null,
 
+/// When the terminal last had activity, null if it hasn't.
+activity: ?Timestamp = null,
+
+/// `custom-shader-idle`, `0` for never.
+idle_ms: u64 = 0,
+
 /// True within the `cursor-duration` of a shader of a cursor change.
 pub fn cursorActive(self: CustomShaderSchedule, options: Options) bool {
     return self.cursorRemainingNs(options) > 0;
@@ -41,11 +47,20 @@ fn cursorRemainingNs(self: CustomShaderSchedule, options: Options) i96 {
     return duration_ns - changed.durationTo(self.now).nanoseconds;
 }
 
+/// True once the terminal has had no activity for `custom-shader-idle`,
+/// which stops the shader animation.
+pub fn idle(self: CustomShaderSchedule) bool {
+    if (self.idle_ms == 0) return false;
+    const activity = self.activity orelse return false;
+    return self.msSince(activity) >= self.idle_ms;
+}
+
 /// True while the shaders animate: always with `custom-shader-animation =
 /// always`, while the terminal is focused with `true`, and never with
-/// `false`. While they don't, no shader is `due` except one that hasn't
-/// run yet.
+/// `false`, nor once the terminal is `idle`. While they don't, no shader
+/// is `due` except one that hasn't run yet.
 pub fn animating(self: CustomShaderSchedule) bool {
+    if (self.idle()) return false;
     return switch (self.animation) {
         .false => false,
         .true => self.focused,
@@ -160,6 +175,12 @@ pub fn wakeMs(self: CustomShaderSchedule, soonest_due_ns: i96) u64 {
         std.time.ns_per_ms,
     ) catch unreachable);
     return @max(ms, self.draw_interval_ms);
+}
+
+fn msSince(self: CustomShaderSchedule, t: Timestamp) u64 {
+    const ns = t.durationTo(self.now).nanoseconds;
+    if (ns <= 0) return 0;
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
 }
 
 fn at(ms: i96) Timestamp {
@@ -302,6 +323,14 @@ test "animating" {
     s.animation = .false;
     s.focused = true;
     try testing.expect(!s.animating());
+
+    // Idle stops it even with `always`.
+    s.animation = .always;
+    s.activity = at(29_000);
+    s.idle_ms = 30_000;
+    try testing.expect(!s.animating());
+    s.activity = at(30_001);
+    try testing.expect(s.animating());
 }
 
 test "wake when cursor-fps expires before the next frame" {
@@ -352,6 +381,19 @@ test "runTime" {
     // Early for another reason, or a whole frame behind: now.
     try testing.expectEqual(at(1_000), s.runTime(options, at(905)));
     try testing.expectEqual(at(1_000), s.runTime(options, at(800)));
+}
+
+test "idle" {
+    const testing = std.testing;
+    var s = testSchedule(60_000);
+    s.activity = at(29_000);
+    try testing.expect(!s.idle());
+    s.idle_ms = 30_000;
+    try testing.expect(s.idle());
+    s.activity = at(30_001);
+    try testing.expect(!s.idle());
+    s.activity = null;
+    try testing.expect(!s.idle());
 }
 
 test "wakeMs" {

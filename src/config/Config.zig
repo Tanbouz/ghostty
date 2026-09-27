@@ -3350,6 +3350,24 @@ keybind: Keybinds = .{},
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader-animation": CustomShaderAnimation = .true,
 
+/// Stop animating custom shaders once the terminal has been idle for this
+/// long, to save GPU power and battery on terminals left open but unused.
+/// Any change to the terminal contents or cursor, a resize, or focusing the
+/// terminal counts as activity and restarts the animation.
+///
+/// Programs that keep updating the screen, such as a clock in a status
+/// bar, count as activity and keep the animation running. An animated
+/// image keeps playing while idle, and each of its frames runs the
+/// shaders once to show it, except background shaders, without restarting
+/// the animation.
+///
+/// The value is a duration such as `30s` or `5m`, in the same format as
+/// `undo-timeout`. By default this is unset and the animation never stops,
+/// and a value of `0` does the same.
+///
+/// This can be changed at runtime and will affect all open terminals.
+@"custom-shader-idle": ?Duration = null,
+
 /// Bell features to enable if bell support is available in your runtime. Not
 /// all features are available on all runtimes. The format of this is a list of
 /// features to enable separated by commas. If you prefix a feature with `no-`
@@ -11666,6 +11684,34 @@ test "clipboard write limit" {
         std.math.maxInt(usize),
         cfg.@"clipboard-write-limit-bytes".value,
     );
+}
+
+test "custom-shader-idle" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    try testing.expect(cfg.@"custom-shader-idle" == null);
+
+    var it: TestIterator = .{ .data = &.{
+        "--custom-shader-idle=5m",
+    } };
+    try cfg.loadIter(alloc, &it);
+    try testing.expectEqual(
+        5 * std.time.ns_per_min,
+        cfg.@"custom-shader-idle".?.duration,
+    );
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try formatterpkg.formatEntry(
+        ?Duration,
+        "custom-shader-idle",
+        cfg.@"custom-shader-idle",
+        &buf.writer,
+    );
+    try testing.expectEqualStrings("custom-shader-idle = 5m\n", buf.written());
 }
 
 test "compatibility: scrollback-limit renamed to bytes" {

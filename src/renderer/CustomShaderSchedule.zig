@@ -37,6 +37,9 @@ cursor_changed: ?Timestamp = null,
 /// When the terminal last had activity, null if it hasn't.
 activity: ?Timestamp = null,
 
+/// `custom-shader-unfocused-fps`, `0` for none.
+unfocused_fps: u8 = 0,
+
 /// `custom-shader-idle`, `0` for never.
 idle_ms: u64 = 0,
 
@@ -73,12 +76,24 @@ pub fn animating(self: CustomShaderSchedule) bool {
 }
 
 /// The frame rate cap of a shader right now: its `cursor-fps` shortly
-/// after the cursor changed, otherwise its `fps`. `0` means uncapped.
+/// after the cursor changed, otherwise its `fps`, lowered to
+/// `custom-shader-unfocused-fps` while the terminal isn't focused. `0`
+/// means uncapped.
 pub fn fps(self: CustomShaderSchedule, options: Options) u8 {
-    if (options.@"cursor-fps") |cursor_fps| {
-        if (self.cursorActive(options)) return cursor_fps;
-    }
-    return options.fps;
+    const value = value: {
+        if (options.@"cursor-fps") |cursor_fps| {
+            if (self.cursorActive(options)) break :value cursor_fps;
+        }
+        break :value options.fps;
+    };
+    return if (self.focused) value else capped(value, self.unfocused_fps);
+}
+
+/// A frame rate lowered to `limit`, never raised. `0` is uncapped for
+/// both.
+fn capped(value: u8, limit: u8) u8 {
+    if (limit == 0) return value;
+    return if (value == 0) limit else @min(value, limit);
 }
 
 /// The time between frames of a shader, or zero if it's uncapped. This
@@ -217,12 +232,13 @@ fn testSchedule(now_ms: i96) CustomShaderSchedule {
 test "fps" {
     const testing = std.testing;
     var s = testSchedule(10_000);
+    s.unfocused_fps = 5;
 
     const plain: Options = .{ .fps = 30 };
     const cursor: Options = .{ .fps = 1, .@"cursor-fps" = 60 };
     const uncapped: Options = .{};
 
-    // No cursor change.
+    // Focused, no cursor change.
     try testing.expectEqual(30, s.fps(plain));
     try testing.expectEqual(1, s.fps(cursor));
     try testing.expectEqual(0, s.fps(uncapped));
@@ -233,6 +249,14 @@ test "fps" {
     try testing.expectEqual(30, s.fps(plain));
     s.cursor_changed = at(9_000);
     try testing.expectEqual(1, s.fps(cursor));
+
+    // Unfocused lowers every rate, including uncapped, but never raises.
+    s.focused = false;
+    try testing.expectEqual(5, s.fps(plain));
+    try testing.expectEqual(1, s.fps(cursor));
+    try testing.expectEqual(5, s.fps(uncapped));
+    s.unfocused_fps = 0;
+    try testing.expectEqual(30, s.fps(plain));
 }
 
 test "intervalNs" {

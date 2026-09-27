@@ -788,6 +788,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             background_blur: configpkg.Config.BackgroundBlur,
             scroll_to_bottom_on_output: bool,
             custom_shader_animation: configpkg.CustomShaderAnimation,
+            custom_shader_unfocused_fps: u8,
             custom_shader_idle_ms: u64,
 
             pub fn init(
@@ -864,6 +865,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .background_blur = config.@"background-blur",
                     .scroll_to_bottom_on_output = config.@"scroll-to-bottom".output,
                     .custom_shader_animation = config.@"custom-shader-animation",
+                    .custom_shader_unfocused_fps = config.@"custom-shader-unfocused-fps",
                     .custom_shader_idle_ms = if (config.@"custom-shader-idle") |idle|
                         idle.duration / std.time.ns_per_ms
                     else
@@ -1377,6 +1379,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .animation = self.config.custom_shader_animation,
                 .cursor_changed = self.custom_shader_cursor_changed,
                 .activity = self.custom_shader_activity,
+                .unfocused_fps = self.config.custom_shader_unfocused_fps,
                 .idle_ms = self.config.custom_shader_idle_ms,
             };
         }

@@ -3406,6 +3406,24 @@ keybind: Keybinds = .{},
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader-animation": CustomShaderAnimation = .true,
 
+/// The maximum frame rate, in frames per second, of every custom shader in
+/// a terminal that isn't focused, which includes every terminal while
+/// Ghostty isn't the active application. It lowers the `fps` option of
+/// each shader (see `custom-shader`) and its `cursor-fps`, but never raises
+/// them.
+///
+/// Unfocused terminals only animate with `custom-shader-animation = always`,
+/// so this lets them, such as the other splits of a window, keep
+/// animating slowly instead of either stopping or animating at full rate:
+///
+///     custom-shader-animation = always
+///     custom-shader-unfocused-fps = 5
+///
+/// A value of `0` (default) doesn't limit unfocused terminals.
+///
+/// This can be changed at runtime and will affect all open terminals.
+@"custom-shader-unfocused-fps": u8 = 0,
+
 /// Stop animating custom shaders once the terminal has been idle for this
 /// long, to save GPU power and battery on terminals left open but unused.
 /// Any change to the terminal contents or cursor, a resize, or focusing the

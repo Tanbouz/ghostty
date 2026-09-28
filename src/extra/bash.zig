@@ -125,7 +125,8 @@ fn writeBashCompletions(writer: *std.Io.Writer, comptime os: std.Target.Os.Tag) 
             try writer.writeAll("_themes ;;")
         else if (std.mem.eql(u8, "working-directory", field))
             try writer.writeAll("_dirs ;;")
-        else if (@FieldType(Config, field) == Config.RepeatablePath)
+        else if (@FieldType(Config, field) == Config.RepeatablePath or
+            @FieldType(Config, field) == Config.CustomShaders)
             try writer.writeAll("_files ;;")
         else {
             const compgenPrefix = "_compreply compgen -W \"";

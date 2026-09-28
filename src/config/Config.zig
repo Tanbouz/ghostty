@@ -3178,11 +3178,13 @@ keybind: Keybinds = .{},
 ///
 ///  * `float iTime` - Time in seconds since first frame was rendered.
 ///
-///  * `float iTimeDelta` - Time in seconds since previous frame was rendered.
+///  * `float iTimeDelta` - Time in seconds since this shader last ran,
+///    which is longer than a frame for a shader with a lower `fps`.
 ///
 ///  * `float iFrameRate` - Average framerate. (NOT CURRENTLY SUPPORTED)
 ///
-///  * `int iFrame` - Number of frames that have been rendered so far.
+///  * `int iFrame` - Number of times this shader has run so far, starting
+///    at 1.
 ///
 ///  * `float iChannelTime[4]` - Current time for video or sound input. (N/A)
 ///
@@ -3279,8 +3281,40 @@ keybind: Keybinds = .{},
 /// This can be repeated multiple times to load multiple shaders. The shaders
 /// will be run in the order they are specified.
 ///
+/// A shader can be given options that only apply to it, using the syntax
+/// `path:shader-path,option:value`, with `path` and each option separated
+/// by commas. Whitespace around all values is trimmed, and a value can be
+/// quoted, such as a path containing a comma. Without options, the value
+/// is just the path:
+///
+///     custom-shader = path:waves.glsl,fps:30
+///     custom-shader = crt.glsl
+///
+/// A path that itself looks like options, such as a file named `fps:30` or
+/// `a,fps:30.glsl`, must be written as `path:"fps:30"`.
+///
+/// The available options are:
+///
+///   * `fps` - The maximum frame rate, in frames per second, at which the
+///     shader animates (see `custom-shader-animation`). Every animated
+///     frame runs a shader over every pixel of the terminal, so a lower
+///     value can greatly reduce GPU usage for slow, ambient shaders that
+///     don't need a high frame rate. A value of `0` (default) doesn't cap
+///     it: the shader animates at the display's refresh rate, or at about
+///     120 frames per second with `window-vsync` off. Values at or above
+///     the display's refresh rate, or above 120 with `window-vsync` off,
+///     have the same effect as `0`. The maximum is 255.
+///
+///     Shaders run in order, each over the output of the one before. When
+///     a shader runs, every shader after it runs too, whatever its `fps`.
+///     So list slow background shaders first and fast ones, such as cursor
+///     effects, last.
+///
+///     This only limits animation. When the terminal contents change,
+///     every shader runs immediately.
+///
 /// This can be changed at runtime and will affect all open terminals.
-@"custom-shader": RepeatablePath = .{},
+@"custom-shader": CustomShaders = .{},
 
 /// If `true` (default), the focused terminal surface will run an animation
 /// loop when custom shaders are used. This uses slightly more CPU (generally
@@ -4676,7 +4710,7 @@ fn expandPaths(self: *Config, base: []const u8) !void {
     // Expand all of our paths
     inline for (@typeInfo(Config).@"struct".field_names, @typeInfo(Config).@"struct".field_types) |field, field_type| {
         switch (field_type) {
-            RepeatablePath, Path => {
+            RepeatablePath, Path, CustomShaders => {
                 try @field(self, field).expand(
                     arena_alloc,
                     base,
@@ -5588,6 +5622,273 @@ pub const CustomShaderAnimation = enum(c_int) {
     false,
     true,
     always,
+};
+
+/// The custom shaders to load, each with its own options, for
+/// custom-shader.
+pub const CustomShaders = struct {
+    const Self = @This();
+
+    // Allocator for the list is the arena for the parent config.
+    value: std.ArrayList(CustomShader) = .empty,
+
+    pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
+        const input = input_ orelse return error.ValueRequired;
+
+        // Empty value resets the list
+        if (input.len == 0) {
+            self.value.clearRetainingCapacity();
+            return;
+        }
+
+        const shader: CustomShader = if (isStruct(input)) shader: {
+            const parsed = try cli.args.parseAutoStruct(
+                CustomShader.Parsed,
+                alloc,
+                std.mem.trim(u8, input, cli.args.whitespace),
+                null,
+            );
+            const path = try Path.parse(alloc, parsed.path) orelse
+                return error.InvalidValue;
+            var options: CustomShader.Options = .{};
+            inline for (@typeInfo(CustomShader.Options).@"struct".field_names) |name| {
+                @field(options, name) = @field(parsed, name);
+            }
+            break :shader .{ .path = path, .options = options };
+        } else shader: {
+            // Options after a bare path, or after a misspelled first field,
+            // would otherwise silently become part of the path.
+            if (namesOption(input)) return error.InvalidValue;
+            break :shader .{ .path = try Path.parse(alloc, input) orelse return };
+        };
+
+        // Zero length paths after removing any ? prefixes or surrounding
+        // quotes are ignored, and don't reset the list.
+        if (shader.path.len() == 0) {
+            if (isStruct(input)) return error.InvalidValue;
+            return;
+        }
+
+        try self.value.append(alloc, shader);
+    }
+
+    /// True if the input names its fields, such as `path:a.glsl,fps:30`,
+    /// rather than being a bare path. Only the first field is checked,
+    /// so a bare path can contain colons and commas.
+    fn isStruct(input: []const u8) bool {
+        const colon = std.mem.indexOfScalar(u8, input, ':') orelse return false;
+        const key = std.mem.trim(u8, input[0..colon], cli.args.whitespace);
+        return std.meta.stringToEnum(
+            std.meta.FieldEnum(CustomShader.Parsed),
+            key,
+        ) != null;
+    }
+
+    /// True if a part of the input after a comma names a field, such as in
+    /// `a.glsl,fps:30`.
+    fn namesOption(input: []const u8) bool {
+        var parts = std.mem.splitScalar(u8, input, ',');
+        _ = parts.first();
+        while (parts.next()) |part| if (isStruct(part)) return true;
+        return false;
+    }
+
+    /// Deep copy of the struct. Required by Config.
+    pub fn clone(self: *const Self, alloc: Allocator) Allocator.Error!Self {
+        const value = try self.value.clone(alloc);
+        for (value.items) |*item| item.path = try item.path.clone(alloc);
+        return .{ .value = value };
+    }
+
+    /// Compare if two of our value are equal. Required by Config.
+    pub fn equal(self: Self, other: Self) bool {
+        if (self.value.items.len != other.value.items.len) return false;
+        for (self.value.items, other.value.items) |a, b| {
+            if (!a.path.equal(b.path)) return false;
+            if (!std.meta.eql(a.options, b.options)) return false;
+        }
+        return true;
+    }
+
+    /// Used by Formatter
+    pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
+        if (self.value.items.len == 0) {
+            try formatter.formatEntry(void, {});
+            return;
+        }
+
+        // A path with options is escaped, which writes each byte outside
+        // printable ASCII as four (`\xNN`), plus room for the options.
+        var buf: [4 * std.Io.Dir.max_path_bytes + 128]u8 = undefined;
+        for (self.value.items) |item| {
+            var writer: std.Io.Writer = .fixed(&buf);
+            item.format(&writer) catch return error.OutOfMemory;
+            try formatter.formatEntry([]const u8, writer.buffered());
+        }
+    }
+
+    /// Expand all the paths relative to the base directory.
+    pub fn expand(
+        self: *Self,
+        alloc: Allocator,
+        base: []const u8,
+        diags: *cli.DiagnosticList,
+    ) !void {
+        for (self.value.items) |*item| {
+            try item.path.expand(alloc, base, diags);
+        }
+    }
+
+    test "parseCLI" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var list: Self = .{};
+        try list.parseCLI(alloc, "a.glsl");
+        try list.parseCLI(alloc, "path:?b.glsl, fps:30");
+        try list.parseCLI(alloc, "fps:20,path:\"c, d.glsl\"");
+        try list.parseCLI(alloc, "e,f:g.glsl");
+        try testing.expectEqual(@as(usize, 4), list.value.items.len);
+
+        const items = list.value.items;
+        try testing.expectEqualStrings("a.glsl", items[0].path.required);
+        try testing.expectEqual(CustomShader.Options{}, items[0].options);
+
+        try testing.expectEqualStrings("b.glsl", items[1].path.optional);
+        try testing.expectEqual(@as(u8, 30), items[1].options.fps);
+
+        try testing.expectEqualStrings("c, d.glsl", items[2].path.required);
+        try testing.expectEqual(@as(u8, 20), items[2].options.fps);
+
+        // A bare path can contain commas and colons.
+        try testing.expectEqualStrings("e,f:g.glsl", items[3].path.required);
+
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,speed:2"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,fps:fast"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,fps:300"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "fps:30"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:,fps:30"));
+        try testing.expectEqual(@as(usize, 4), list.value.items.len);
+
+        // Options without `path:`, or after a misspelled field
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "h.glsl,fps:30"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "pth:h.glsl, fps:30"));
+        try testing.expectEqual(@as(usize, 4), list.value.items.len);
+
+        // Such a path can still be given with `path:`, and whitespace in a
+        // bare path is kept.
+        try list.parseCLI(alloc, "path:\"fps:1,fps:30\"");
+        try list.parseCLI(alloc, " i.glsl");
+        try testing.expectEqualStrings("fps:1,fps:30", list.value.items[4].path.required);
+        try testing.expectEqualStrings(" i.glsl", list.value.items[5].path.required);
+        list.value.shrinkRetainingCapacity(4);
+
+        // Zero length paths are ignored
+        try list.parseCLI(alloc, "?");
+        try testing.expectEqual(@as(usize, 4), list.value.items.len);
+
+        try list.parseCLI(alloc, "");
+        try testing.expectEqual(@as(usize, 0), list.value.items.len);
+    }
+
+    test "formatConfig" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+
+        var list: Self = .{};
+        try list.parseCLI(alloc, "a,b.glsl");
+        try list.parseCLI(alloc, "path:?c.glsl, fps:30");
+        try list.parseCLI(alloc, "path:d.glsl,fps:0");
+        try list.parseCLI(alloc, "path:\"d,fps:1\"");
+        try list.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
+        try testing.expectEqualSlices(
+            u8,
+            "a = a,b.glsl\n" ++
+                "a = path:\"?c.glsl\",fps:30\n" ++
+                "a = d.glsl\n" ++
+                "a = path:\"d,fps:1\"\n",
+            buf.written(),
+        );
+    }
+
+    test "formatConfig long non-ASCII path" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+
+        // Escaping writes each of these bytes as four.
+        const name = comptime name: {
+            var bytes: [600]u8 = undefined;
+            for (0..300) |i| bytes[i * 2 ..][0..2].* = "é".*;
+            break :name bytes;
+        };
+        var list: Self = .{};
+        try list.parseCLI(alloc, "path:" ++ name ++ ".glsl,fps:30");
+        try list.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
+        try testing.expect(std.mem.startsWith(u8, buf.written(), "a = path:\""));
+        try testing.expect(std.mem.endsWith(u8, buf.written(), ".glsl\",fps:30\n"));
+    }
+};
+
+/// A custom shader and its options, see custom-shader.
+pub const CustomShader = struct {
+    path: Path,
+    options: Options = .{},
+
+    pub const Options = struct {
+        fps: u8 = 0,
+    };
+
+    /// The fields of an entry that names them, see `CustomShaders`.
+    const Parsed = struct {
+        path: []const u8,
+        fps: u8 = 0,
+    };
+
+    /// Writes the entry the way it's written in the config: a bare path
+    /// with default options, unless that would read as fields, otherwise
+    /// every field that isn't a default.
+    fn format(self: CustomShader, writer: *std.Io.Writer) !void {
+        const prefix = switch (self.path) {
+            .optional => "?",
+            .required => "",
+        };
+        const path = switch (self.path) {
+            inline else => |path| path,
+        };
+        const options = self.options;
+        if (std.meta.eql(options, Options{}) and
+            !CustomShaders.isStruct(path) and
+            !CustomShaders.namesOption(path))
+        {
+            try writer.print("{s}{s}", .{ prefix, path });
+            return;
+        }
+
+        // Quoted, so that commas in the path aren't read as separators.
+        try writer.print("path:\"{s}{f}\"", .{ prefix, std.zig.fmtString(path) });
+        const info = @typeInfo(Options).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attrs| {
+            const value = @field(options, name);
+            if (!std.meta.eql(value, attrs.defaultValue(field_type).?)) {
+                try writer.print(",{s}:", .{name});
+                switch (@typeInfo(field_type)) {
+                    .optional => try writer.print("{d}", .{value.?}),
+                    .bool => try writer.print("{}", .{value}),
+                    else => try writer.print("{d}", .{value}),
+                }
+            }
+        }
+    }
 };
 
 /// Valid values for macos-non-native-fullscreen

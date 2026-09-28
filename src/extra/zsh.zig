@@ -64,7 +64,9 @@ fn writeZshCompletions(writer: *std.Io.Writer, comptime os: std.Target.Os.Tag) !
         } else if (std.mem.eql(u8, "working-directory", name)) {
             try writer.writeAll(equals_required);
             try writer.writeAll("{_files -/}");
-        } else if (@FieldType(Config, name) == Config.RepeatablePath) {
+        } else if (@FieldType(Config, name) == Config.RepeatablePath or
+            @FieldType(Config, name) == Config.CustomShaders)
+        {
             try writer.writeAll(equals_required);
             try writer.writeAll("_files"); // todo check if this is needed
         } else {

@@ -91,18 +91,23 @@ pub const Uniforms = extern struct {
 pub const Target = enum { glsl, msl };
 
 /// Load a set of shaders from files and convert them to the target
-/// format. The shader order is preserved.
+/// format. The shader order is preserved. An optional shader that doesn't
+/// exist is skipped, so the index in `shaders` of each loaded shader is
+/// appended to `loaded`.
 pub fn loadFromFiles(
     alloc_gpa: Allocator,
-    paths: configpkg.RepeatablePath,
+    shaders: configpkg.Config.CustomShaders,
     target: Target,
+    loaded: *std.ArrayList(usize),
 ) ![]const [:0]const u8 {
     var list: std.ArrayList([:0]const u8) = .empty;
     defer list.deinit(alloc_gpa);
     errdefer for (list.items) |shader| alloc_gpa.free(shader);
+    loaded.clearRetainingCapacity();
+    errdefer loaded.clearRetainingCapacity();
 
-    for (paths.value.items) |item| {
-        const path, const optional = switch (item) {
+    for (shaders.value.items, 0..) |item, i| {
+        const path, const optional = switch (item.path) {
             .optional => |path| .{ path, true },
             .required => |path| .{ path, false },
         };
@@ -116,6 +121,7 @@ pub fn loadFromFiles(
         };
         log.info("loaded custom shader path={s}", .{path});
         try list.append(alloc_gpa, shader);
+        try loaded.append(alloc_gpa, i);
     }
 
     return try list.toOwnedSlice(alloc_gpa);

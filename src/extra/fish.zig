@@ -64,7 +64,8 @@ fn writeCompletions(writer: *std.Io.Writer, comptime os: std.Target.Os.Tag) !voi
         else if (std.mem.eql(u8, "working-directory", field))
             try writer.writeAll(" -f -k -a \"(__fish_complete_directories)\"")
         else {
-            try writer.writeAll(if (Field != Config.RepeatablePath) " -f" else " -F");
+            try writer.writeAll(if (Field != Config.RepeatablePath and
+                Field != Config.CustomShaders) " -f" else " -F");
             switch (@typeInfo(Field)) {
                 .optional => @compileError("unwrap optionals to determine the completion"),
                 .bool => {},

@@ -22,6 +22,7 @@ const Overlay = @import("Overlay.zig");
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
+const CustomShaderSchedule = @import("CustomShaderSchedule.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -276,10 +277,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
 
-        /// One entry per custom shader: for every shader but the last,
-        /// the texture holding its output, which the next shader reads.
-        /// Its textures are freed in `releaseGpuResources`.
+        /// One entry per custom shader: when it last ran and, for every
+        /// shader but the last, the texture holding its output. This is
+        /// how the `fps` option skips a shader without losing its
+        /// image. Its textures are freed in `releaseGpuResources`.
         custom_shader_stages: std.ArrayList(CustomShaderStage) = .empty,
+
+        /// For each loaded custom shader, its index in the
+        /// `custom-shader` config, which has its options. An optional
+        /// shader that doesn't exist isn't loaded, so these can differ.
+        custom_shader_indices: std.ArrayList(usize) = .empty,
+
+        /// One per configured shader, indexed by `custom_shader_indices`.
+        /// Unlike the stages, clocks survive a resize or a hidden window
+        /// so that a shader that animates by `iFrame` doesn't start over.
+        custom_shader_clocks: std.ArrayList(CustomShaderClock) = .empty,
 
         /// The `target_config_modified` the stage textures were created
         /// for. It changes with the blending mode, which sets their pixel
@@ -340,12 +352,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// frame state struct so we can start working on a new frame.
             frame_sema: std.Io.Semaphore = .{ .permits = buf_count },
 
-            pub fn init(api: GraphicsAPI, custom_shaders: bool) !SwapChain {
+            pub fn init(
+                alloc: Allocator,
+                api: GraphicsAPI,
+                custom_shaders: bool,
+            ) !SwapChain {
                 var result: SwapChain = .{ .frames = undefined };
 
                 // Initialize all of our frame state.
                 for (&result.frames) |*frame| {
-                    frame.* = try FrameState.init(api, custom_shaders);
+                    frame.* = try FrameState.init(alloc, api, custom_shaders);
                 }
 
                 return result;
@@ -414,7 +430,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const CellTextBuffer = Buffer(shaderpkg.CellText);
             const BgImageBuffer = Buffer(shaderpkg.BgImage);
 
-            pub fn init(api: GraphicsAPI, custom_shaders: bool) !FrameState {
+            pub fn init(
+                alloc: Allocator,
+                api: GraphicsAPI,
+                custom_shaders: bool,
+            ) !FrameState {
                 // Uniform buffer contains exactly 1 uniform struct. The
                 // uniform data will be undefined so this must be set before
                 // a frame is drawn.
@@ -458,7 +478,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 var custom_shader_state =
                     if (custom_shaders)
-                        try CustomShaderState.init(api)
+                        try CustomShaderState.init(alloc, api)
                     else
                         null;
                 errdefer if (custom_shader_state) |*state| state.deinit();
@@ -507,6 +527,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Per-shader state kept across frames, see `custom_shader_stages`.
         const CustomShaderStage = struct {
+            /// When this shader last ran, null if it has no output yet.
+            last_run: ?std.Io.Timestamp = null,
+
             /// The output of the last run, read by the next shader.
             /// Null for the last shader, which draws to the screen.
             texture: ?Texture,
@@ -515,6 +538,101 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.texture) |texture| texture.deinit();
             }
         };
+
+        /// What a custom shader is told about its own runs, see
+        /// `custom_shader_clocks`.
+        const CustomShaderClock = struct {
+            /// The expanded path, borrowed from the current config.
+            path: []const u8,
+
+            /// How many times this shader has run, its `iFrame`.
+            runs: i32 = 0,
+
+            /// When this shader last ran, for its `iTimeDelta`.
+            last_run: ?std.Io.Timestamp = null,
+
+            /// Keep each shader's clock when its position or options change.
+            /// Match repeated paths in order, consuming each old clock once.
+            fn reload(
+                clocks: *std.ArrayList(CustomShaderClock),
+                alloc: Allocator,
+                shaders: []const configpkg.Config.CustomShader,
+            ) !void {
+                var next = try std.ArrayList(CustomShaderClock).initCapacity(alloc, shaders.len);
+                for (shaders) |shader| {
+                    const path = switch (shader.path) {
+                        .optional, .required => |path| path,
+                    };
+                    const clock = next.addOneAssumeCapacity();
+                    clock.* = .{ .path = path };
+                    for (clocks.items, 0..) |old, i| {
+                        if (!std.mem.eql(u8, old.path, path)) continue;
+                        clock.runs = old.runs;
+                        clock.last_run = old.last_run;
+                        _ = clocks.orderedRemove(i);
+                        break;
+                    }
+                }
+
+                clocks.deinit(alloc);
+                clocks.* = next;
+            }
+        };
+
+        test "custom shader clocks follow paths across config reloads" {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+            var clocks: std.ArrayList(CustomShaderClock) = .empty;
+            defer clocks.deinit(alloc);
+
+            const a: configpkg.Config.CustomShader = .{ .path = .{ .required = "a" } };
+            const b: configpkg.Config.CustomShader = .{ .path = .{ .required = "b" } };
+            try CustomShaderClock.reload(&clocks, alloc, &.{ a, b });
+            clocks.items[0].runs = 5;
+            clocks.items[0].last_run = .{ .nanoseconds = 123 };
+            clocks.items[1].runs = 7;
+
+            // Replace a with a new shader in the same slot.
+            const c: configpkg.Config.CustomShader = .{ .path = .{ .required = "c" } };
+            try CustomShaderClock.reload(&clocks, alloc, &.{ c, b });
+            try testing.expectEqual(@as(i32, 0), clocks.items[0].runs);
+            try testing.expectEqual(null, clocks.items[0].last_run);
+            try testing.expectEqual(@as(i32, 7), clocks.items[1].runs);
+
+            // Move b and change its options. Restoring a starts a new clock.
+            const path = try alloc.dupeSentinel(u8, "b", 0);
+            defer alloc.free(path);
+            const faster: configpkg.Config.CustomShader = .{
+                .path = .{ .optional = path },
+                .options = .{ .fps = 30 },
+            };
+            clocks.items[1].last_run = .{ .nanoseconds = 456 };
+            try CustomShaderClock.reload(&clocks, alloc, &.{ faster, c, a });
+            try testing.expect(clocks.items[0].path.ptr == path.ptr);
+            try testing.expectEqual(@as(i32, 7), clocks.items[0].runs);
+            try testing.expectEqual(@as(i96, 456), clocks.items[0].last_run.?.nanoseconds);
+            try testing.expectEqual(@as(i32, 0), clocks.items[2].runs);
+        }
+
+        test "custom shader clocks match duplicate paths in order" {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+            var clocks: std.ArrayList(CustomShaderClock) = .empty;
+            defer clocks.deinit(alloc);
+
+            const a: configpkg.Config.CustomShader = .{ .path = .{ .required = "a" } };
+            const b: configpkg.Config.CustomShader = .{ .path = .{ .required = "b" } };
+            try CustomShaderClock.reload(&clocks, alloc, &.{ a, b, a });
+            clocks.items[0].runs = 1;
+            clocks.items[1].runs = 2;
+            clocks.items[2].runs = 3;
+
+            try CustomShaderClock.reload(&clocks, alloc, &.{ b, a, a, a });
+            try testing.expectEqual(@as(i32, 2), clocks.items[0].runs);
+            try testing.expectEqual(@as(i32, 1), clocks.items[1].runs);
+            try testing.expectEqual(@as(i32, 3), clocks.items[2].runs);
+            try testing.expectEqual(@as(i32, 0), clocks.items[3].runs);
+        }
 
         /// State relevant to our custom shaders if we have any.
         const CustomShaderState = struct {
@@ -535,15 +653,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// texture.
             sampler: Sampler,
 
-            uniforms: UniformBuffer,
+            /// The uniforms of each shader, which differ because each runs
+            /// at its own rate. Created as they're needed, see
+            /// `uniformBuffer`.
+            uniforms: std.ArrayListUnmanaged(UniformBuffer) = .empty,
+
+            /// The allocator for `uniforms`.
+            alloc: Allocator,
 
             const UniformBuffer = Buffer(shadertoy.Uniforms);
 
-            pub fn init(api: GraphicsAPI) !CustomShaderState {
-                // Create a GPU buffer to hold our uniforms.
-                var uniforms = try UniformBuffer.init(api.uniformBufferOptions(), 1);
-                errdefer uniforms.deinit();
-
+            pub fn init(alloc: Allocator, api: GraphicsAPI) !CustomShaderState {
                 // Initialize the terminal texture at 1x1 px, this is
                 // slightly wasteful but it's only done once so whatever.
                 const terminal_texture = try Texture.init(
@@ -560,14 +680,32 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 return .{
                     .terminal_texture = terminal_texture,
                     .sampler = sampler,
-                    .uniforms = uniforms,
+                    .alloc = alloc,
                 };
             }
 
             pub fn deinit(self: *CustomShaderState) void {
                 self.terminal_texture.deinit();
                 self.sampler.deinit();
-                self.uniforms.deinit();
+                for (self.uniforms.items) |*b| b.deinit();
+                self.uniforms.deinit(self.alloc);
+            }
+
+            /// The uniform buffer of the shader at index `i`.
+            pub fn uniformBuffer(
+                self: *CustomShaderState,
+                api: GraphicsAPI,
+                i: usize,
+            ) !*UniformBuffer {
+                while (self.uniforms.items.len <= i) {
+                    try self.uniforms.ensureUnusedCapacity(self.alloc, 1);
+                    const buffer = try UniformBuffer.init(
+                        api.uniformBufferOptions(),
+                        1,
+                    );
+                    self.uniforms.appendAssumeCapacity(buffer);
+                }
+                return &self.uniforms.items[i];
             }
 
             pub fn resize(
@@ -617,7 +755,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             faint_opacity: u8,
             min_contrast: f32,
             padding_color: configpkg.WindowPaddingColor,
-            custom_shaders: configpkg.RepeatablePath,
+            custom_shaders: configpkg.Config.CustomShaders,
             bg_image: ?configpkg.Path,
             bg_image_opacity: f32,
             bg_image_position: configpkg.BackgroundImagePosition,
@@ -840,6 +978,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             result.updateFontGridUniforms();
             result.updateScreenSizeUniforms();
             result.updateBgImageBuffer();
+            try CustomShaderClock.reload(
+                &result.custom_shader_clocks,
+                alloc,
+                result.config.custom_shaders.value.items,
+            );
+            errdefer result.custom_shader_clocks.deinit(alloc);
             try result.prepBackgroundImage();
 
             return result;
@@ -857,6 +1001,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.latest_frame.deinit(global.io());
             self.custom_shader_stages.deinit(self.alloc);
+            self.custom_shader_clocks.deinit(self.alloc);
+            self.custom_shader_indices.deinit(self.alloc);
 
             // Stop and release the display link. Surfaces are destroyed
             // on the main thread, where `close` stops the link before
@@ -887,14 +1033,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const arena_alloc = arena.allocator();
 
             // Load our custom shaders
+            var loaded: std.ArrayList(usize) = .empty;
             const custom_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
                 arena_alloc,
                 self.config.custom_shaders,
                 GraphicsAPI.custom_shader_target,
+                &loaded,
             ) catch |err| err: {
                 log.warn("error loading custom shaders err={}", .{err});
                 break :err &.{};
             };
+            self.custom_shader_indices.clearRetainingCapacity();
+            try self.custom_shader_indices.appendSlice(self.alloc, loaded.items);
 
             const has_custom_shaders = custom_shaders.len > 0;
 
@@ -1134,22 +1284,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         };
 
         /// The soonest animation wake this renderer needs, if any:
-        /// custom shader animation wants continuous draw-only wakes
-        /// at draw_interval_ms while active, and a running Kitty
+        /// custom shader animation wants a draw-only wake when its next
+        /// shader is due (see `customShaderWakeMs`), and a running Kitty
         /// graphics animation wants an update wake when its next
         /// frame is due. The renderer thread drives its animation
         /// timer off this, re-querying after every wake.
         ///
         /// Must be called on the render thread.
-        pub fn animationWake(self: *const Self) ?AnimationWake {
-            // Custom shaders animate by redrawing on a fixed cadence,
-            // gated by configuration and focus.
+        pub fn animationWake(self: *Self) ?AnimationWake {
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
+            return self.animationWakeLocked();
+        }
+
+        /// The body of `animationWake`. Must be called with `draw_mutex`
+        /// held, because it reads the custom shader stages, and a draw on
+        /// the main thread, such as during a live resize, can rebuild
+        /// them.
+        fn animationWakeLocked(self: *const Self) ?AnimationWake {
+            // Custom shaders animate by redrawing when the next one is
+            // due, gated by configuration and focus.
             const shader_delay: ?u64 = shader: {
                 if (!self.has_custom_shaders) break :shader null;
+                const interval = self.customShaderWakeMs(self.customShaderSchedule());
                 break :shader switch (self.config.custom_shader_animation) {
                     .false => null,
-                    .always => draw_interval_ms,
-                    .true => if (self.focused) draw_interval_ms else null,
+                    .always => interval,
+                    .true => if (self.focused) interval else null,
                 };
             };
 
@@ -1182,9 +1343,108 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return null;
         }
 
+        /// The schedule of the custom shaders right now, see
+        /// `CustomShaderSchedule`.
+        fn customShaderSchedule(self: *const Self) CustomShaderSchedule {
+            _ = self;
+            return .{
+                .now = .now(global.io(), .awake),
+                .draw_interval_ms = draw_interval_ms,
+            };
+        }
+
+        /// The options of the loaded custom shader at index `i`, from its
+        /// `custom-shader` entry.
+        fn customShaderOptions(
+            self: *const Self,
+            i: usize,
+        ) configpkg.Config.CustomShader.Options {
+            const indices = self.custom_shader_indices.items;
+            const shaders = self.config.custom_shaders.value.items;
+            // After the config changes, until the shaders are reloaded.
+            if (i >= indices.len or indices[i] >= shaders.len) return .{};
+            return shaders[indices[i]].options;
+        }
+
+        /// How long until the next custom shader is due, which is when
+        /// the animation loop needs to wake. Waking for the next due
+        /// shader rather than at the fastest shader's cadence keeps a
+        /// slower shader from being rounded down to a multiple of it.
+        fn customShaderWakeMs(
+            self: *const Self,
+            schedule: CustomShaderSchedule,
+        ) u64 {
+            const stages = self.custom_shader_stages.items;
+            // Before the shaders and stages exist, every draw runs
+            // everything, so wake at the draw interval.
+            if (stages.len == 0 or
+                stages.len != self.shaders.post_pipelines.len)
+                return draw_interval_ms;
+
+            var soonest: i96 = std.math.maxInt(i96);
+            for (stages, 0..) |stage, i| {
+                const due_in = schedule.dueInNs(
+                    self.customShaderOptions(i),
+                    stage.last_run,
+                );
+                soonest = @min(soonest, due_in);
+            }
+            return schedule.wakeMs(soonest);
+        }
+
+        /// The index of the first custom shader that must run this frame,
+        /// or the shader count if none is due yet. A shader is due when its
+        /// `fps` interval has passed since it last ran; every
+        /// shader after it runs too, because its input changed.
+        ///
+        /// Only draws for custom shader animation are throttled. With
+        /// vsync, the display link fires at the display's refresh rate
+        /// regardless of our animation wake delay, so this is where
+        /// the `fps` option takes effect.
+        fn customShaderFirstDue(self: *const Self) usize {
+            const stages = self.custom_shader_stages.items;
+            if (stages.len != self.shaders.post_pipelines.len) return 0;
+            const wake = self.animationWakeLocked() orelse return 0;
+            // Kitty graphics animations must never be throttled.
+            if (wake.kind != .draw) return 0;
+            const schedule = self.customShaderSchedule();
+            for (stages, 0..) |stage, i| {
+                if (schedule.due(self.customShaderOptions(i), stage.last_run)) return i;
+            }
+            return stages.len;
+        }
+
+        /// The uniforms for the custom shader at index `i` running at
+        /// `now`. Its `iTimeDelta` and `iFrame` are its own, since it runs
+        /// at its own rate.
+        fn customShaderStageUniforms(
+            self: *const Self,
+            i: usize,
+            now: std.Io.Timestamp,
+        ) shadertoy.Uniforms {
+            var uniforms = self.custom_shader_uniforms;
+            const index = self.custom_shader_indices.items[i];
+            const clock = self.custom_shader_clocks.items[index];
+            uniforms.frame = clock.runs +% 1;
+            uniforms.time_delta = if (clock.last_run) |last| delta: {
+                const ns: f32 = @floatFromInt(last.durationTo(now).nanoseconds);
+                break :delta ns / std.time.ns_per_s;
+            } else 0;
+            return uniforms;
+        }
+
+        /// Record that the custom shader at index `i` ran at `now`.
+        fn customShaderRan(self: *Self, i: usize, now: std.Io.Timestamp) void {
+            const index = self.custom_shader_indices.items[i];
+            const clock = &self.custom_shader_clocks.items[index];
+            clock.runs +%= 1;
+            clock.last_run = now;
+        }
+
         /// Make `custom_shader_stages` match the loaded custom shaders and
-        /// the screen size.
-        fn syncCustomShaderStages(self: *Self) !void {
+        /// the screen size. Returns true if the stages were rebuilt, which
+        /// discards any cached shader output.
+        fn syncCustomShaderStages(self: *Self) !bool {
             const count = self.shaders.post_pipelines.len;
             const width = self.size.screen.width;
             const height = self.size.screen.height;
@@ -1197,7 +1457,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     const texture = stage.texture orelse continue;
                     if (texture.width != width or texture.height != height) break :fresh;
                 }
-                return;
+                return false;
             }
 
             self.deinitCustomShaderStages();
@@ -1214,6 +1474,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 stages.appendAssumeCapacity(.{ .texture = texture });
             }
             self.custom_shader_stages_config = self.target_config_modified;
+            return true;
         }
 
         fn deinitCustomShaderStages(self: *Self) void {
@@ -1348,13 +1609,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (display_id) |id| display_link.setDisplay(id);
 
-            const should_run =
-                // Non-visible windows never vsync
-                self.visible and
-                // Only vsync if we have cell or image changes or animation
-                (self.cells_rebuilt or
-                    self.images_rebuilt or
-                    self.animationWake() != null);
+            // Only vsync if we have cell or image changes or animation, and never
+            // for a window that isn't visible. The animation depends on the
+            // custom shader stages, and a draw on the main thread can
+            // rebuild them, so decide under the draw mutex.
+            const should_run = wanted: {
+                self.draw_mutex.lockUncancelable(global.io());
+                defer self.draw_mutex.unlock(global.io());
+                break :wanted self.visible and
+                    (self.cells_rebuilt or
+                        self.images_rebuilt or
+                        self.animationWakeLocked() != null);
+            };
 
             display_link.setRunning(should_run);
         }
@@ -1830,6 +2096,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const swap_chain: *SwapChain, const swap_chain_rebuilt: bool =
                 if (self.swap_chain) |*sc| .{ sc, false } else rebuild: {
                     self.swap_chain = try SwapChain.init(
+                        self.alloc,
                         self.api,
                         self.has_custom_shaders,
                     );
@@ -1850,8 +2117,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
                 self.images_rebuilt or
-                self.animationWake() != null or
+                self.animationWakeLocked() != null or
                 sync;
+
+            // A redraw for custom shader animation alone only runs the
+            // shaders that are due. If none is, wait for the next frame
+            // and keep the display link running. Anything else runs
+            // them all, including the first frame, when the shaders
+            // haven't been initialized yet.
+            const animation_only = !(size_changed or
+                swap_chain_rebuilt or
+                self.cells_rebuilt or
+                self.images_rebuilt or
+                self.reinitialize_shaders or
+                sync);
+            var first_stage: usize = if (animation_only)
+                self.customShaderFirstDue()
+            else
+                0;
+            if (animation_only and
+                self.shaders.post_pipelines.len > 0 and
+                first_stage >= self.shaders.post_pipelines.len) return false;
 
             if (!needs_redraw) {
                 // Ask our caller to resync the display link once the draw
@@ -1882,7 +2168,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // if we have a state but don't need it we remove it.
             if (self.has_custom_shaders) {
                 if (frame.custom_shader_state == null) {
-                    frame.custom_shader_state = try .init(self.api);
+                    frame.custom_shader_state = try .init(self.alloc, self.api);
                     try frame.custom_shader_state.?.resize(
                         self.api,
                         surface_size.width,
@@ -1905,9 +2191,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // Keep our per-shader stages in step with the shaders and
-            // the screen size.
+            // the screen size. Rebuilding them loses every cached
+            // shader output, so all shaders must run.
             if (self.has_custom_shaders) {
-                try self.syncCustomShaderStages();
+                if (try self.syncCustomShaderStages()) first_stage = 0;
             } else {
                 self.deinitCustomShaderStages();
             }
@@ -1935,6 +2222,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Update per-frame custom shader uniforms.
             try self.updateCustomShaderUniformsForFrame();
+
+            // Every decision about the custom shaders in this frame is
+            // for the same point in time.
+            const schedule = self.customShaderSchedule();
 
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
@@ -1966,11 +2257,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
             }
 
+            // Set up the uniforms of every active custom shader now, even
+            // ones that won't run, because nothing after `beginFrame` may
+            // fail: the frame would be released twice. Each shader's
+            // uniforms only depend on its own clock, which only changes
+            // after it runs, so they're the same as when it runs.
+            if (frame.custom_shader_state) |*state| {
+                for (self.custom_shader_stages.items, 0..) |_, i| {
+                    const uniforms = try state.uniformBuffer(self.api, i);
+                    try uniforms.sync(&.{self.customShaderStageUniforms(i, schedule.now)});
+                }
+            }
+
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             defer frame_ctx.complete(sync);
 
-            {
+            // Skip drawing the terminal when the first custom shader
+            // doesn't run: nothing reads it this frame. Whenever the first
+            // shader runs, the terminal is drawn into this frame's own
+            // texture first.
+            if (first_stage == 0) {
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (frame.custom_shader_state) |state|
                         .{ .texture = state.terminal_texture }
@@ -2071,19 +2378,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
             }
 
-            // If we have custom shaders, then we render them. Each reads
-            // the output of the shader before it, and the first reads the
+            // If we have custom shaders, then we render the ones that are
+            // due. Each reads the output of the shader before it, cached
+            // from whenever that one last ran, and the first reads the
             // terminal.
             if (frame.custom_shader_state) |*state| {
-                // Sync our uniforms.
-                try state.uniforms.sync(&.{self.custom_shader_uniforms});
-
+                const now = schedule.now;
                 const stages = self.custom_shader_stages.items;
-                for (self.shaders.post_pipelines, 0..) |pipeline, i| {
+                const pipelines = self.shaders.post_pipelines;
+                for (pipelines[first_stage..], first_stage..) |pipeline, i| {
                     const input: Texture = if (i == 0)
                         state.terminal_texture
                     else
                         stages[i - 1].texture.?;
+
+                    const uniforms = &state.uniforms.items[i];
 
                     var pass = frame_ctx.renderPass(&.{.{
                         .target = if (stages[i].texture) |texture|
@@ -2096,7 +2405,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     pass.step(.{
                         .pipeline = pipeline,
-                        .uniforms = state.uniforms.buffer,
+                        .uniforms = uniforms.buffer,
                         .textures = &.{input},
                         .samplers = &.{state.sampler},
                         .draw = .{
@@ -2104,6 +2413,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             .vertex_count = 3,
                         },
                     });
+
+                    stages[i].last_run = schedule.runTime(
+                        self.customShaderOptions(i),
+                        stages[i].last_run,
+                    );
+                    self.customShaderRan(i, now);
                 }
             }
 
@@ -2284,8 +2599,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const old_blending = self.config.blending;
             const custom_shaders_changed = !self.config.custom_shaders.equal(config.custom_shaders);
 
+            try CustomShaderClock.reload(
+                &self.custom_shader_clocks,
+                self.alloc,
+                config.custom_shaders.value.items,
+            );
             self.config.deinit();
             self.config = config.*;
+
+            // Refresh the loaded indices before the next draw, even if
+            // preparing the background image below fails.
+            if (custom_shaders_changed) self.reinitialize_shaders = true;
 
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();
@@ -2306,10 +2630,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // And indicate that our swap chain targets need to
                 // be re-created to account for the new blending mode.
                 self.target_config_modified +%= 1;
-            }
-
-            if (custom_shaders_changed) {
-                self.reinitialize_shaders = true;
             }
         }
 

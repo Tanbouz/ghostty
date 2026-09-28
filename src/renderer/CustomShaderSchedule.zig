@@ -1,0 +1,173 @@
+//! When each custom shader runs: whether it's due and when the animation
+//! needs to wake next, from its options and the renderer's state at one
+//! point in time. It works only on plain values, so it's tested here
+//! without a renderer. The renderer makes one
+//! for each decision, see `customShaderSchedule` in generic.zig.
+const CustomShaderSchedule = @This();
+
+const std = @import("std");
+const configpkg = @import("../config.zig");
+
+const Options = configpkg.Config.CustomShader.Options;
+const Timestamp = std.Io.Timestamp;
+
+/// The time the decisions are for.
+now: Timestamp,
+
+/// The shortest time between animation timer wakes. The display link
+/// can draw more often on a faster display.
+draw_interval_ms: u64,
+
+/// The frame rate cap of a shader, its `fps`. `0` means uncapped.
+pub fn fps(self: CustomShaderSchedule, options: Options) u8 {
+    _ = self;
+    return options.fps;
+}
+
+/// The time between frames of a shader, or zero if it's uncapped. This
+/// doesn't depend on the display's refresh rate, which can be out of date,
+/// such as after the display's settings change, so the cap always holds.
+pub fn intervalNs(self: CustomShaderSchedule, options: Options) i96 {
+    const value = self.fps(options);
+    if (value == 0) return 0;
+    return @divTrunc(std.time.ns_per_s, @as(i96, value));
+}
+
+/// Nanoseconds until a shader that last ran at `last_run` is due, zero
+/// or less if it's due already. An uncapped shader, or one that hasn't
+/// run, is always due.
+pub fn dueInNs(
+    self: CustomShaderSchedule,
+    options: Options,
+    last_run: ?Timestamp,
+) i96 {
+    const last = last_run orelse return 0;
+    const interval = self.intervalNs(options);
+    if (interval == 0) return 0;
+    return interval - last.durationTo(self.now).nanoseconds;
+}
+
+/// The time to record as the last run of a shader that runs now and last
+/// ran at `last_run`. When it runs close to when it was due, that's the
+/// time it was due: the animation wakes a little late, and recording when
+/// it actually ran would push every later frame back by that much,
+/// lowering the rate and drifting against the display's refreshes. A
+/// shader that runs early, such as for a terminal change, or falls a
+/// whole frame behind starts over from now rather than catching up.
+pub fn runTime(
+    self: CustomShaderSchedule,
+    options: Options,
+    last_run: ?Timestamp,
+) Timestamp {
+    const last = last_run orelse return self.now;
+    const interval = self.intervalNs(options);
+    if (interval == 0) return self.now;
+    const late = last.durationTo(self.now).nanoseconds - interval;
+    if (late < -self.tickSlackNs() or late >= interval) return self.now;
+    return last.addDuration(.{ .nanoseconds = interval });
+}
+
+/// True if a shader that last ran at `last_run` should run now.
+pub fn due(
+    self: CustomShaderSchedule,
+    options: Options,
+    last_run: ?Timestamp,
+) bool {
+    return self.dueInNs(options, last_run) <= self.tickSlackNs();
+}
+
+/// How early a frame may run and still count as due. The display link
+/// ticks every few milliseconds, so a tick that lands a hair before the
+/// deadline would otherwise push the frame to the next tick and make the
+/// animation judder.
+fn tickSlackNs(self: CustomShaderSchedule) i96 {
+    return self.draw_interval_ms * std.time.ns_per_ms / 2;
+}
+
+/// The milliseconds until the animation needs to wake, given the soonest
+/// `dueInNs` of the shaders. Never less than `draw_interval_ms`.
+pub fn wakeMs(self: CustomShaderSchedule, soonest_due_ns: i96) u64 {
+    const ns = soonest_due_ns;
+    if (ns <= 0) return self.draw_interval_ms;
+    const ms: u64 = @intCast(std.math.divCeil(
+        i96,
+        ns,
+        std.time.ns_per_ms,
+    ) catch unreachable);
+    return @max(ms, self.draw_interval_ms);
+}
+
+fn at(ms: i96) Timestamp {
+    return .{ .nanoseconds = ms * std.time.ns_per_ms };
+}
+
+fn testSchedule(now_ms: i96) CustomShaderSchedule {
+    return .{ .now = at(now_ms), .draw_interval_ms = 8 };
+}
+
+test "fps" {
+    const testing = std.testing;
+    const s = testSchedule(0);
+    try testing.expectEqual(30, s.fps(.{ .fps = 30 }));
+    try testing.expectEqual(0, s.fps(.{}));
+}
+
+test "intervalNs" {
+    const testing = std.testing;
+    const s = testSchedule(0);
+    try testing.expectEqual(100 * std.time.ns_per_ms, s.intervalNs(.{ .fps = 10 }));
+    try testing.expectEqual(0, s.intervalNs(.{}));
+    try testing.expectEqual(4_166_666, s.intervalNs(.{ .fps = 240 }));
+    // The timer never wakes faster than the draw interval.
+    try testing.expectEqual(8, s.wakeMs(s.intervalNs(.{ .fps = 240 })));
+}
+
+test "due" {
+    const testing = std.testing;
+    const s = testSchedule(1_000);
+    const options: Options = .{ .fps = 10 };
+
+    // Never ran, or uncapped: due.
+    try testing.expect(s.due(options, null));
+    try testing.expect(s.due(.{}, at(999)));
+
+    // 100 ms interval: 60 ms in, 40 ms to go.
+    try testing.expectEqual(40 * std.time.ns_per_ms, s.dueInNs(options, at(940)));
+    try testing.expect(!s.due(options, at(940)));
+
+    // Within half the draw interval of the deadline counts as due.
+    try testing.expect(s.due(options, at(904)));
+    try testing.expect(!s.due(options, at(905)));
+    try testing.expect(s.due(options, at(800)));
+}
+
+test "runTime" {
+    const testing = std.testing;
+    const s = testSchedule(1_000);
+    const options: Options = .{ .fps = 10 };
+
+    // Never ran, or uncapped: now.
+    try testing.expectEqual(at(1_000), s.runTime(options, null));
+    try testing.expectEqual(at(1_000), s.runTime(.{}, at(900)));
+
+    // Close to when it was due, on time, late or early: the due time.
+    try testing.expectEqual(at(1_000), s.runTime(options, at(900)));
+    try testing.expectEqual(at(998), s.runTime(options, at(898)));
+    try testing.expectEqual(at(1_003), s.runTime(options, at(903)));
+    try testing.expectEqual(at(901), s.runTime(options, at(801)));
+
+    // Early for another reason, or a whole frame behind: now.
+    try testing.expectEqual(at(1_000), s.runTime(options, at(905)));
+    try testing.expectEqual(at(1_000), s.runTime(options, at(800)));
+}
+
+test "wakeMs" {
+    const testing = std.testing;
+    const s = testSchedule(0);
+    try testing.expectEqual(8, s.wakeMs(0));
+    try testing.expectEqual(8, s.wakeMs(-5 * std.time.ns_per_ms));
+    try testing.expectEqual(8, s.wakeMs(3 * std.time.ns_per_ms));
+    // Rounded up, so the wake never comes before the shader is due.
+    try testing.expectEqual(34, s.wakeMs(33_300_000));
+    try testing.expectEqual(1000, s.wakeMs(std.time.ns_per_s));
+}

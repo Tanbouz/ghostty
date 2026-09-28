@@ -276,6 +276,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
 
+        /// One entry per custom shader: for every shader but the last,
+        /// the texture holding its output, which the next shader reads.
+        /// Its textures are freed in `releaseGpuResources`.
+        custom_shader_stages: std.ArrayList(CustomShaderStage) = .empty,
+
+        /// The `target_config_modified` the stage textures were created
+        /// for. It changes with the blending mode, which sets their pixel
+        /// format.
+        custom_shader_stages_config: usize = 0,
+
         /// When the cursor left the previous cursor of the custom shader
         /// uniforms.
         custom_shader_cursor_left: ?std.Io.Timestamp = null,
@@ -495,13 +505,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         };
 
+        /// Per-shader state kept across frames, see `custom_shader_stages`.
+        const CustomShaderStage = struct {
+            /// The output of the last run, read by the next shader.
+            /// Null for the last shader, which draws to the screen.
+            texture: ?Texture,
+
+            pub fn deinit(self: *CustomShaderStage) void {
+                if (self.texture) |texture| texture.deinit();
+            }
+        };
+
         /// State relevant to our custom shaders if we have any.
         const CustomShaderState = struct {
-            /// When we have a custom shader state, we maintain a front
-            /// and back texture which we use as a swap chain to render
-            /// between when multiple custom shaders are defined.
-            front_texture: Texture,
-            back_texture: Texture,
+            /// When we have custom shaders, the terminal is drawn to this
+            /// texture instead of the screen, and the first custom shader
+            /// reads it as its input.
+            terminal_texture: Texture,
 
             /// Shadertoy uses a sampler for accessing the various channel
             /// textures. In Metal, we need to explicitly create these since
@@ -511,56 +531,41 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// explicit sampler.
             ///
             /// Samplers are immutable and describe sampling properties so
-            /// we can share the sampler across front/back textures (although
-            /// we only need it for the source texture at a time, we don't
-            /// need to "swap" it).
+            /// we can share the sampler across every shader's input
+            /// texture.
             sampler: Sampler,
 
             uniforms: UniformBuffer,
 
             const UniformBuffer = Buffer(shadertoy.Uniforms);
 
-            /// Swap the front and back textures.
-            pub fn swap(self: *CustomShaderState) void {
-                std.mem.swap(Texture, &self.front_texture, &self.back_texture);
-            }
-
             pub fn init(api: GraphicsAPI) !CustomShaderState {
                 // Create a GPU buffer to hold our uniforms.
                 var uniforms = try UniformBuffer.init(api.uniformBufferOptions(), 1);
                 errdefer uniforms.deinit();
 
-                // Initialize the front and back textures at 1x1 px, this
-                // is slightly wasteful but it's only done once so whatever.
-                const front_texture = try Texture.init(
+                // Initialize the terminal texture at 1x1 px, this is
+                // slightly wasteful but it's only done once so whatever.
+                const terminal_texture = try Texture.init(
                     api.textureOptions(),
                     1,
                     1,
                     null,
                 );
-                errdefer front_texture.deinit();
-                const back_texture = try Texture.init(
-                    api.textureOptions(),
-                    1,
-                    1,
-                    null,
-                );
-                errdefer back_texture.deinit();
+                errdefer terminal_texture.deinit();
 
                 const sampler = try Sampler.init(api.samplerOptions());
                 errdefer sampler.deinit();
 
                 return .{
-                    .front_texture = front_texture,
-                    .back_texture = back_texture,
+                    .terminal_texture = terminal_texture,
                     .sampler = sampler,
                     .uniforms = uniforms,
                 };
             }
 
             pub fn deinit(self: *CustomShaderState) void {
-                self.front_texture.deinit();
-                self.back_texture.deinit();
+                self.terminal_texture.deinit();
                 self.sampler.deinit();
                 self.uniforms.deinit();
             }
@@ -571,26 +576,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 width: usize,
                 height: usize,
             ) !void {
-                const front_texture = try Texture.init(
+                const terminal_texture = try Texture.init(
                     api.textureOptions(),
                     @intCast(width),
                     @intCast(height),
                     null,
                 );
-                errdefer front_texture.deinit();
-                const back_texture = try Texture.init(
-                    api.textureOptions(),
-                    @intCast(width),
-                    @intCast(height),
-                    null,
-                );
-                errdefer back_texture.deinit();
+                errdefer terminal_texture.deinit();
 
-                self.front_texture.deinit();
-                self.back_texture.deinit();
-
-                self.front_texture = front_texture;
-                self.back_texture = back_texture;
+                self.terminal_texture.deinit();
+                self.terminal_texture = terminal_texture;
             }
         };
 
@@ -861,6 +856,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.search_matches) |*m| m.arena.deinit();
 
             self.latest_frame.deinit(global.io());
+            self.custom_shader_stages.deinit(self.alloc);
 
             // Stop and release the display link. Surfaces are destroyed
             // on the main thread, where `close` stops the link before
@@ -1186,6 +1182,45 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return null;
         }
 
+        /// Make `custom_shader_stages` match the loaded custom shaders and
+        /// the screen size.
+        fn syncCustomShaderStages(self: *Self) !void {
+            const count = self.shaders.post_pipelines.len;
+            const width = self.size.screen.width;
+            const height = self.size.screen.height;
+            const stages = &self.custom_shader_stages;
+
+            if (stages.items.len == count) fresh: {
+                if (self.custom_shader_stages_config !=
+                    self.target_config_modified) break :fresh;
+                for (stages.items) |stage| {
+                    const texture = stage.texture orelse continue;
+                    if (texture.width != width or texture.height != height) break :fresh;
+                }
+                return;
+            }
+
+            self.deinitCustomShaderStages();
+            errdefer self.deinitCustomShaderStages();
+            try stages.ensureTotalCapacity(self.alloc, count);
+            for (0..count) |i| {
+                // The last shader draws straight to the screen.
+                const texture: ?Texture = if (i + 1 < count) try Texture.init(
+                    self.api.textureOptions(),
+                    @intCast(width),
+                    @intCast(height),
+                    null,
+                ) else null;
+                stages.appendAssumeCapacity(.{ .texture = texture });
+            }
+            self.custom_shader_stages_config = self.target_config_modified;
+        }
+
+        fn deinitCustomShaderStages(self: *Self) void {
+            for (self.custom_shader_stages.items) |*stage| stage.deinit();
+            self.custom_shader_stages.clearRetainingCapacity();
+        }
+
         /// Returns true if the display link is running, meaning frames
         /// are paced by display refresh. In that case the render thread
         /// must only draw when the display link wakes it through
@@ -1260,6 +1295,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 sc.deinit();
                 self.swap_chain = null;
             }
+            self.deinitCustomShaderStages();
 
             // Release the shaders as well if we're unrealized.
             if (!self.display_realized) {
@@ -1868,6 +1904,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.updateScreenSizeUniforms();
             }
 
+            // Keep our per-shader stages in step with the shaders and
+            // the screen size.
+            if (self.has_custom_shaders) {
+                try self.syncCustomShaderStages();
+            } else {
+                self.deinitCustomShaderStages();
+            }
+
             // If this frame's target isn't the correct size, or the target
             // config has changed (such as when the blending mode changes),
             // remove it and replace it with a new one with the right values.
@@ -1929,7 +1973,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             {
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (frame.custom_shader_state) |state|
-                        .{ .texture = state.back_texture }
+                        .{ .texture = state.terminal_texture }
                     else
                         .{ .target = frame.target },
                     .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
@@ -2027,17 +2071,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
             }
 
-            // If we have custom shaders, then we render them.
+            // If we have custom shaders, then we render them. Each reads
+            // the output of the shader before it, and the first reads the
+            // terminal.
             if (frame.custom_shader_state) |*state| {
                 // Sync our uniforms.
                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
 
+                const stages = self.custom_shader_stages.items;
                 for (self.shaders.post_pipelines, 0..) |pipeline, i| {
-                    defer state.swap();
+                    const input: Texture = if (i == 0)
+                        state.terminal_texture
+                    else
+                        stages[i - 1].texture.?;
 
                     var pass = frame_ctx.renderPass(&.{.{
-                        .target = if (i < self.shaders.post_pipelines.len - 1)
-                            .{ .texture = state.front_texture }
+                        .target = if (stages[i].texture) |texture|
+                            .{ .texture = texture }
                         else
                             .{ .target = frame.target },
                         .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
@@ -2047,7 +2097,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     pass.step(.{
                         .pipeline = pipeline,
                         .uniforms = state.uniforms.buffer,
-                        .textures = &.{state.back_texture},
+                        .textures = &.{input},
                         .samplers = &.{state.sampler},
                         .draw = .{
                             .type = .triangle,

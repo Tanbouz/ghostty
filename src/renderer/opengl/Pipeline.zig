@@ -71,6 +71,9 @@ pub fn init(comptime VertexAttributes: ?type, opts: Options) !Self {
 
 pub fn deinit(self: *const Self) void {
     self.program.destroy();
+    // A framebuffer keeps the memory of the last texture it drew to.
+    self.fbo.destroy();
+    self.vao.destroy();
 }
 
 fn autoAttribute(

@@ -282,10 +282,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
 
-        /// One entry per custom shader: when it last ran and, for every
-        /// shader but the last, the texture holding its output. This is
-        /// how the `fps` option skips a shader without losing its
-        /// image. Its textures are freed in `releaseGpuResources`.
+        /// One entry per custom shader: when it last ran and the texture
+        /// holding its output, which the next shader reads. The last
+        /// shader has none unless it's drawn behind the terminal. This is
+        /// how the `fps` option skips a shader without losing its image.
+        /// Its textures are freed in `releaseGpuResources`.
         custom_shader_stages: std.ArrayList(CustomShaderStage) = .empty,
 
         /// For each loaded custom shader, its index in the
@@ -297,6 +298,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Unlike the stages, clocks survive a resize or a hidden window
         /// so that a shader that animates by `iFrame` doesn't start over.
         custom_shader_clocks: std.ArrayList(CustomShaderClock) = .empty,
+
+        /// True if something other than time that background layers read,
+        /// such as the colors, changed since the last draw. They run then
+        /// even if they aren't due.
+        custom_shader_layers_stale: bool = false,
 
         /// The `target_config_modified` the stage textures were created
         /// for. It changes with the blending mode, which sets their pixel
@@ -543,8 +549,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// When this shader last ran, null if it has no output yet.
             last_run: ?std.Io.Timestamp = null,
 
-            /// The output of the last run, read by the next shader.
-            /// Null for the last shader, which draws to the screen.
+            /// The output of the last run, read by the next shader. Null
+            /// for the last shader, which draws to the screen, unless it's
+            /// drawn behind the terminal.
             texture: ?Texture,
 
             pub fn deinit(self: *CustomShaderStage) void {
@@ -667,9 +674,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             sampler: Sampler,
 
             /// The uniforms of each shader, which differ because each runs
-            /// at its own rate. Created as they're needed, see
-            /// `uniformBuffer`.
-            uniforms: std.ArrayListUnmanaged(UniformBuffer) = .empty,
+            /// at its own rate and resolution. Created as they're needed,
+            /// see `uniformBuffer`.
+            uniforms: std.ArrayList(UniformBuffer) = .empty,
 
             /// The allocator for `uniforms`.
             alloc: Allocator,
@@ -1440,9 +1447,40 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return stages.len;
         }
 
+        /// How many of the first custom shaders are drawn behind the
+        /// terminal, see `CustomShaderSchedule.backgroundLayers`.
+        fn customShaderBackgroundLayers(self: *const Self) usize {
+            const max = CustomShaderSchedule.max_background_layers;
+            var backgrounds: [max]bool = undefined;
+            const count = @min(self.shaders.post_pipelines.len, max);
+            for (backgrounds[0..count], 0..) |*background, i| {
+                background.* = self.customShaderOptions(i).background;
+            }
+            return CustomShaderSchedule.backgroundLayers(backgrounds[0..count]);
+        }
+
+        /// The resolution divisor of the custom shader at index `i`,
+        /// 1 unless it's drawn behind the terminal.
+        fn customShaderScale(self: *const Self, i: usize) usize {
+            if (i >= self.customShaderBackgroundLayers()) return 1;
+            return self.customShaderOptions(i).downscale;
+        }
+
+        /// The size of the output of the custom shader at index `i`.
+        fn customShaderStageSize(self: *const Self, i: usize) struct { usize, usize } {
+            return CustomShaderSchedule.stageSize(
+                self.size.screen.width,
+                self.size.screen.height,
+                self.customShaderScale(i),
+            );
+        }
+
         /// The uniforms for the custom shader at index `i` running at
         /// `now`. Its `iTimeDelta` and `iFrame` are its own, since it runs
-        /// at its own rate.
+        /// at its own rate. One drawn behind the terminal has every size
+        /// and position in its own resolution. The first of those
+        /// reads the full-size terminal, and each after it reads the
+        /// output of the one before.
         fn customShaderStageUniforms(
             self: *const Self,
             i: usize,
@@ -1456,6 +1494,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const ns: f32 = @floatFromInt(last.durationTo(now).nanoseconds);
                 break :delta ns / std.time.ns_per_s;
             } else 0;
+            if (i >= self.customShaderBackgroundLayers()) return uniforms;
+
+            const width, const height = self.customShaderStageSize(i);
+            uniforms.resolution = .{ @floatFromInt(width), @floatFromInt(height), 1 };
+            if (i > 0) {
+                const in_width, const in_height = self.customShaderStageSize(i - 1);
+                uniforms.channel_resolution[0] = .{
+                    @floatFromInt(in_width),
+                    @floatFromInt(in_height),
+                    1,
+                    0,
+                };
+            }
+            const s: f32 = @floatFromInt(self.customShaderScale(i));
+            for (&uniforms.current_cursor) |*v| v.* /= s;
+            for (&uniforms.previous_cursor) |*v| v.* /= s;
+            for (uniforms.mouse[0..2]) |*v| v.* /= s;
             return uniforms;
         }
 
@@ -1472,15 +1527,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// discards any cached shader output.
         fn syncCustomShaderStages(self: *Self) !bool {
             const count = self.shaders.post_pipelines.len;
-            const width = self.size.screen.width;
-            const height = self.size.screen.height;
+            const layers = self.customShaderBackgroundLayers();
             const stages = &self.custom_shader_stages;
 
             if (stages.items.len == count) fresh: {
                 if (self.custom_shader_stages_config !=
                     self.target_config_modified) break :fresh;
-                for (stages.items) |stage| {
+                for (stages.items, 0..) |stage, i| {
+                    const needs_texture = i + 1 < count or i < layers;
+                    if ((stage.texture != null) != needs_texture) break :fresh;
                     const texture = stage.texture orelse continue;
+                    const width, const height = self.customShaderStageSize(i);
                     if (texture.width != width or texture.height != height) break :fresh;
                 }
                 return false;
@@ -1490,8 +1547,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             errdefer self.deinitCustomShaderStages();
             try stages.ensureTotalCapacity(self.alloc, count);
             for (0..count) |i| {
-                // The last shader draws straight to the screen.
-                const texture: ?Texture = if (i + 1 < count) try Texture.init(
+                // The last shader draws straight to the screen, unless
+                // it's drawn behind the terminal.
+                const width, const height = self.customShaderStageSize(i);
+                const texture: ?Texture = if (i + 1 < count or
+                    i < layers) try Texture.init(
                     self.api.textureOptions(),
                     @intCast(width),
                     @intCast(height),
@@ -1534,13 +1594,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Flag that we need to update our custom shaders
             self.custom_shader_focused_changed = true;
 
-            // Regaining focus wakes an idle shader animation. Draws on
-            // the main thread read `custom_shader_activity`, so write it
-            // under the draw mutex.
-            if (focus) {
+            // Draws on the main thread read these, so write them under the
+            // draw mutex.
+            {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
-                self.custom_shader_activity = .now(global.io(), .awake);
+
+                // Background layers can read `iFocus`.
+                self.custom_shader_layers_stale = true;
+
+                // Regaining focus wakes an idle shader animation.
+                if (focus) self.custom_shader_activity = .now(global.io(), .awake);
             }
 
             self.syncDisplayLink(null, null);
@@ -2241,6 +2305,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.reinitialize_shaders) {
                 self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
+                // Background layers only run when they're due, so without
+                // this they would keep showing the old shaders until then.
+                self.deinitCustomShaderStages();
                 try self.initShaders();
             }
 
@@ -2312,6 +2379,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // for the same point in time.
             const schedule = self.customShaderSchedule();
 
+            // Background layers otherwise only run when they're due, which
+            // none is while the shaders don't animate.
+            const layers_stale = self.custom_shader_layers_stale;
+            self.custom_shader_layers_stale = false;
+
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
             try frame.cells_bg.sync(self.cells.bg_cells);
@@ -2358,14 +2430,67 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             defer frame_ctx.complete(sync);
 
-            // Skip drawing the terminal when the first custom shader
-            // doesn't run: nothing reads it this frame. Whenever the first
-            // shader runs, the terminal is drawn into this frame's own
-            // texture first.
-            if (first_stage == 0) {
+            // The first custom shaders, drawn behind the terminal, each at
+            // its own resolution. They don't read the terminal being
+            // drawn, so each only runs when it's due or when the layer
+            // below it ran, not whenever the terminal changes. While the
+            // shaders don't animate, only a layer that was never drawn is
+            // due, so the others keep their last output.
+            const scene_layers: usize = if (frame.custom_shader_state != null)
+                self.customShaderBackgroundLayers()
+            else
+                0;
+            if (scene_layers > 0) {
+                const state = &frame.custom_shader_state.?;
+                const stages = self.custom_shader_stages.items;
+                const now = schedule.now;
+                var input_changed = false;
+                for (0..scene_layers) |i| {
+                    const stage = &stages[i];
+                    const options = self.customShaderOptions(i);
+                    if (!input_changed and !layers_stale and (first_stage > i or
+                        !schedule.due(options, stage.last_run))) continue;
+                    input_changed = true;
+
+                    const uniforms = &state.uniforms.items[i];
+
+                    var pass = frame_ctx.renderPass(&.{.{
+                        .target = .{ .texture = stage.texture.? },
+                        .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                    }});
+                    defer pass.complete();
+
+                    pass.step(.{
+                        .pipeline = self.shaders.post_pipelines[i],
+                        .uniforms = uniforms.buffer,
+                        .textures = &.{if (i == 0)
+                            state.terminal_texture
+                        else
+                            stages[i - 1].texture.?},
+                        .samplers = &.{state.sampler},
+                        .draw = .{
+                            .type = .triangle,
+                            .vertex_count = 3,
+                        },
+                    });
+
+                    stage.last_run = schedule.runTime(options, stage.last_run);
+                    self.customShaderRan(i, now);
+                }
+            }
+
+            // Skip drawing the terminal when the shader that reads it
+            // doesn't run: nothing reads it this frame. The shader that
+            // reads it is the first one after the background layers.
+            // Whenever that shader runs, the terminal is drawn into this
+            // frame's own texture first. If every custom shader is drawn
+            // behind the terminal, the terminal goes straight to the
+            // screen.
+            if (first_stage <= scene_layers) {
                 var pass = frame_ctx.renderPass(&.{.{
-                    .target = if (frame.custom_shader_state) |state|
-                        .{ .texture = state.terminal_texture }
+                    .target = if (frame.custom_shader_state != null and
+                        self.shaders.post_pipelines.len > scene_layers)
+                        .{ .texture = frame.custom_shader_state.?.terminal_texture }
                     else
                         .{ .target = frame.target },
                     .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
@@ -2383,7 +2508,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 //       CPU-side. In the future when we have utilities for
                 //       that we should remove this step and use clear_color.
 
-                if (self.bg_image) |img| switch (img) {
+                // Custom shaders drawn behind the terminal take the
+                // place of both.
+                if (scene_layers > 0) {
+                    pass.step(.{
+                        .pipeline = self.shaders.pipelines.bg_scene,
+                        .uniforms = frame.uniforms.buffer,
+                        .textures = &.{self.custom_shader_stages.items[scene_layers - 1].texture.?},
+                        .draw = .{ .type = .triangle, .vertex_count = 3 },
+                    });
+                } else if (self.bg_image) |img| switch (img) {
                     .ready => |texture| pass.step(.{
                         .pipeline = self.shaders.pipelines.bg_image,
                         .uniforms = frame.uniforms.buffer,
@@ -2471,8 +2605,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const now = schedule.now;
                 const stages = self.custom_shader_stages.items;
                 const pipelines = self.shaders.post_pipelines;
-                for (pipelines[first_stage..], first_stage..) |pipeline, i| {
-                    const input: Texture = if (i == 0)
+                const start = @max(first_stage, scene_layers);
+                for (pipelines[start..], start..) |pipeline, i| {
+                    const input: Texture = if (i == scene_layers)
                         state.terminal_texture
                     else
                         stages[i - 1].texture.?;
@@ -2896,6 +3031,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
             const colors: *const terminal.RenderState.Colors = &self.terminal_state.colors;
+
+            const old = uniforms.*;
+            defer if (!uniforms.sameColors(&old)) {
+                self.custom_shader_layers_stale = true;
+            };
 
             // 256-color palette
             for (colors.palette, 0..) |color, i| {

@@ -14,6 +14,11 @@ const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } =
             .fragment_fn = loadShaderCode("../shaders/glsl/bg_color.f.glsl"),
             .blending_enabled = false,
         } },
+        .{ "bg_scene", .{
+            .vertex_fn = loadShaderCode("../shaders/glsl/full_screen.v.glsl"),
+            .fragment_fn = loadShaderCode("../shaders/glsl/bg_scene.f.glsl"),
+            .blending_enabled = false,
+        } },
         .{ "cell_bg", .{
             .vertex_fn = loadShaderCode("../shaders/glsl/full_screen.v.glsl"),
             .fragment_fn = loadShaderCode("../shaders/glsl/cell_bg.f.glsl"),

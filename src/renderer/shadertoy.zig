@@ -40,6 +40,23 @@ pub const Uniforms = extern struct {
     selection_foreground_color: [4]f32 align(16),
     selection_background_color: [4]f32 align(16),
 
+    /// Whether every color of the terminal, including the palette, is the
+    /// same as in `other`. The colors of the cursor and its text aren't
+    /// included: they can change with every cell it's on.
+    pub fn sameColors(self: *const Uniforms, other: *const Uniforms) bool {
+        inline for (.{
+            "palette",
+            "background_color",
+            "foreground_color",
+            "cursor_color",
+            "selection_foreground_color",
+            "selection_background_color",
+        }) |name| {
+            if (!std.meta.eql(@field(self, name), @field(other, name))) return false;
+        }
+        return true;
+    }
+
     /// A cursor that moves on within this many nanoseconds only passed through
     /// where it was. On enter, for example, it's at the start of the new
     /// line until the shell has written its prompt.
@@ -469,6 +486,23 @@ test "custom shader selection uniform layout matches compiled GLSL" {
         }
         try testing.expect(found);
     }
+}
+
+test "sameColors" {
+    const testing = std.testing;
+
+    const a = std.mem.zeroes(Uniforms);
+    var b = a;
+    b.time = 1;
+    b.current_cursor_color = @splat(1);
+    b.cursor_text = @splat(1);
+    try testing.expect(a.sameColors(&b));
+
+    b.palette[4][2] = 1;
+    try testing.expect(!a.sameColors(&b));
+    b = a;
+    b.background_color[0] = 1;
+    try testing.expect(!a.sameColors(&b));
 }
 
 test "changeCursor" {

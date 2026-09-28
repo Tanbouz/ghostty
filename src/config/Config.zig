@@ -3287,7 +3287,8 @@ keybind: Keybinds = .{},
 /// quoted, such as a path containing a comma. Without options, the value
 /// is just the path:
 ///
-///     custom-shader = path:waves.glsl,fps:30
+///     custom-shader = path:scenery.glsl,background:true,downscale:3,fps:1
+///     custom-shader = path:waves.glsl,background:true,downscale:3,fps:30
 ///     custom-shader = crt.glsl
 ///     custom-shader = path:cursor.glsl,cursor-fps:60
 ///
@@ -3312,10 +3313,11 @@ keybind: Keybinds = .{},
 ///     effects, last.
 ///
 ///     This only limits animation. When the terminal contents change,
-///     every shader runs immediately. That holds while the shaders don't
-///     animate too, such as in an unfocused terminal: each change,
-///     including a new frame of an animated image, runs them once so they
-///     show it, and nothing else runs them.
+///     every shader runs immediately, except background shaders (see
+///     below). That holds while the shaders don't animate too, such as in
+///     an unfocused terminal: each change, including a new frame of an
+///     animated image, runs them once so they show it, and nothing else
+///     runs them.
 ///
 ///   * `cursor-fps` - The frame rate to use instead of `fps` for
 ///     `cursor-duration` after the cursor moves or changes.
@@ -3328,6 +3330,60 @@ keybind: Keybinds = .{},
 ///     moves or changes, such as `500ms` or `2s`, in the same format as
 ///     `undo-timeout`. Set it to at least the length of the effect.
 ///     Default `1s`.
+///
+///   * `background` - Set to `true` to draw the shader behind the terminal
+///     instead of over it. See below. Default `false`.
+///
+///   * `downscale` - Run a background shader at a fraction of the window's
+///     resolution, so that it runs over far fewer pixels. With a value of
+///     `4`, it runs at a quarter of the width and height, which is one
+///     sixteenth of the pixels, and each pixel it outputs is enlarged to a
+///     4x4 block without smoothing. This suits output that is blocky or
+///     soft anyway, such as pixel art, gradients or fog. A value of `1`
+///     (default) runs it at full size, and the largest value is `8`.
+///     Ignored without `background`, since the text would be blocky too.
+///
+/// ## Background shaders
+///
+/// The terminal is drawn over a background shader's output, which takes the
+/// place of the background color (and background image), so text stays
+/// sharp. The shader must therefore draw only the background:
+///
+///   * With `downscale`, `iResolution` and `fragCoord` are in the smaller
+///     resolution.
+///   * `iChannel0` of the first background shader is the full-size terminal
+///     from a few frames earlier, not the one being drawn, and it includes
+///     the background's last output. It's empty right after a resize. If
+///     every custom shader is a background shader there is no such
+///     terminal, and `iChannel0` has no defined contents, so don't read it.
+///   * The output should be opaque. `background-opacity` is applied to it
+///     the same way it is to the background color. With a `macos-glass`
+///     style of `background-blur` the background color isn't drawn, and
+///     neither are background shaders.
+///   * Text is drawn over whatever the shader outputs. Cells with their
+///     own background color cover it.
+///
+/// Up to four background shaders can be drawn as layers, each with its own
+/// `downscale`. Each layer after the first reads the output of the layer before
+/// it as `iChannel0` instead of the terminal, and `iChannelResolution[0]`
+/// is that layer's size. This lets a background be split into a still
+/// layer, such as scenery, at a very low `fps`, and an animated layer
+/// drawn over it, as in the example above. Only the last layer is drawn
+/// behind the terminal, so its `downscale` decides how sharp all of them
+/// look: list blocky layers first and sharp ones last. A fifth or later
+/// background shader runs over the terminal, as if neither option were set.
+///
+/// Background shaders must be listed before every other shader. The
+/// `background` option of a shader listed after one without it is ignored.
+/// The shaders after the layers run at full size as usual, over the
+/// terminal and its new background.
+///
+/// Because background shaders don't read the current terminal, each one
+/// runs only at its `fps`, or when the layer before it runs, not every
+/// time the terminal changes. They also run once when the colors of the
+/// terminal or its focus change. Apart from that, while the shaders don't
+/// animate, background shaders keep their last output, except to draw a layer
+/// for the first time, such as after a resize.
 ///
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader": CustomShaders = .{},
@@ -5688,6 +5744,9 @@ pub const CustomShaders = struct {
             inline for (@typeInfo(CustomShader.Options).@"struct".field_names) |name| {
                 @field(options, name) = @field(parsed, name);
             }
+            if (options.downscale < 1 or
+                options.downscale > CustomShader.max_downscale)
+                return error.InvalidValue;
             break :shader .{ .path = path, .options = options };
         } else shader: {
             // Options after a bare path, or after a misspelled first field,
@@ -5781,7 +5840,7 @@ pub const CustomShaders = struct {
 
         var list: Self = .{};
         try list.parseCLI(alloc, "a.glsl");
-        try list.parseCLI(alloc, "path:?b.glsl, fps:30");
+        try list.parseCLI(alloc, "path:?b.glsl, fps:30, background:true, downscale:3");
         try list.parseCLI(alloc, "fps:20,cursor-fps:60,path:\"c, d.glsl\"");
         try list.parseCLI(alloc, "e,f:g.glsl");
         try testing.expectEqual(@as(usize, 4), list.value.items.len);
@@ -5792,6 +5851,8 @@ pub const CustomShaders = struct {
 
         try testing.expectEqualStrings("b.glsl", items[1].path.optional);
         try testing.expectEqual(@as(u8, 30), items[1].options.fps);
+        try testing.expect(items[1].options.background);
+        try testing.expectEqual(@as(u8, 3), items[1].options.downscale);
         try testing.expectEqual(@as(?u8, null), items[1].options.@"cursor-fps");
 
         try testing.expectEqualStrings("c, d.glsl", items[2].path.required);
@@ -5807,6 +5868,9 @@ pub const CustomShaders = struct {
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,fps:300"));
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "fps:30"));
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:,fps:30"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,background:3"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,downscale:0"));
+        try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,downscale:9"));
         try testing.expectError(error.InvalidValue, list.parseCLI(alloc, "path:h.glsl,cursor-duration:2"));
         try testing.expectEqual(@as(usize, 4), list.value.items.len);
 
@@ -5841,7 +5905,7 @@ pub const CustomShaders = struct {
 
         var list: Self = .{};
         try list.parseCLI(alloc, "a,b.glsl");
-        try list.parseCLI(alloc, "path:?c.glsl, cursor-fps:60, fps:30");
+        try list.parseCLI(alloc, "path:?c.glsl, downscale:3, background:true, cursor-fps:60, fps:30");
         try list.parseCLI(alloc, "path:d.glsl,fps:0");
         try list.parseCLI(alloc, "path:\"d,fps:1\"");
         try list.parseCLI(alloc, "path:f.glsl,cursor-duration:1s500ms");
@@ -5850,7 +5914,7 @@ pub const CustomShaders = struct {
         try testing.expectEqualSlices(
             u8,
             "a = a,b.glsl\n" ++
-                "a = path:\"?c.glsl\",fps:30,cursor-fps:60\n" ++
+                "a = path:\"?c.glsl\",fps:30,cursor-fps:60,background:true,downscale:3\n" ++
                 "a = d.glsl\n" ++
                 "a = path:\"d,fps:1\"\n" ++
                 "a = path:\"f.glsl\",cursor-duration:1s 500ms\n" ++
@@ -5889,14 +5953,25 @@ pub const CustomShader = struct {
     pub const Options = struct {
         fps: u8 = 0,
         @"cursor-fps": ?u8 = null,
+        background: bool = false,
+        downscale: u8 = 1,
         @"cursor-duration": Duration = .{ .duration = std.time.ns_per_s },
     };
+
+    /// The largest `downscale` value. The renderer works out how much to
+    /// enlarge a background shader's output from the screen size and the
+    /// output's size, rounded. Up to this value, that gives back the
+    /// `downscale` value exactly on any window at least 113 pixels wide
+    /// and tall. Larger values would save little more anyway.
+    pub const max_downscale = 8;
 
     /// The fields of an entry that names them, see `CustomShaders`.
     const Parsed = struct {
         path: []const u8,
         fps: u8 = 0,
         @"cursor-fps": ?u8 = null,
+        background: bool = false,
+        downscale: u8 = 1,
         @"cursor-duration": Duration = .{ .duration = std.time.ns_per_s },
     };
 

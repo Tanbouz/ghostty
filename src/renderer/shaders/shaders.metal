@@ -233,6 +233,28 @@ fragment float4 bg_color_fragment(
 }
 
 //-------------------------------------------------------------------
+// Background Scene Shader
+//-------------------------------------------------------------------
+#pragma mark - BG Scene Shader
+
+// Draws the output of a background custom shader (see the `background`
+// option of `custom-shader`). If it ran at a fraction of the screen
+// resolution, each of its pixels is enlarged to a block without
+// smoothing. The texture holds colors exactly as the custom shader wrote
+// them, so they're copied as they are, with the background opacity
+// applied like it is to the background color.
+fragment float4 bg_scene_fragment(
+  FullScreenVertexOut in [[stage_in]],
+  constant Uniforms& uniforms [[buffer(1)]],
+  texture2d<float> scene [[texture(0)]]
+) {
+  uint2 size = uint2(scene.get_width(), scene.get_height());
+  float2 scale = max(round(uniforms.screen_size / float2(size)), 1.0);
+  uint2 pos = min(uint2(in.position.xy / scale), size - 1);
+  return scene.read(pos) * (float(uniforms.bg_color.a) / 255.0);
+}
+
+//-------------------------------------------------------------------
 // Background Image Shader
 //-------------------------------------------------------------------
 #pragma mark - BG Image Shader

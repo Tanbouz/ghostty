@@ -11,6 +11,10 @@ const configpkg = @import("../config.zig");
 const Options = configpkg.Config.CustomShader.Options;
 const Timestamp = std.Io.Timestamp;
 
+/// The most custom shaders that can be drawn behind the terminal, see the
+/// `background` option of `custom-shader`.
+pub const max_background_layers = 4;
+
 /// The time the decisions are for.
 now: Timestamp,
 
@@ -181,6 +185,25 @@ fn msSince(self: CustomShaderSchedule, t: Timestamp) u64 {
     const ns = t.durationTo(self.now).nanoseconds;
     if (ns <= 0) return 0;
     return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+/// How many of the first shaders are drawn behind the terminal, given
+/// their `background` options: shaders count until the first without it,
+/// up to `max_background_layers`.
+pub fn backgroundLayers(backgrounds: []const bool) usize {
+    const max = @min(backgrounds.len, max_background_layers);
+    var n: usize = 0;
+    while (n < max and backgrounds[n]) n += 1;
+    return n;
+}
+
+/// The size of a shader's output for a screen of `width` by `height`,
+/// divided by its `scale` and rounded up so it covers the screen.
+pub fn stageSize(width: usize, height: usize, scale: usize) struct { usize, usize } {
+    return .{
+        std.math.divCeil(usize, width, scale) catch unreachable,
+        std.math.divCeil(usize, height, scale) catch unreachable,
+    };
 }
 
 fn at(ms: i96) Timestamp {
@@ -405,4 +428,32 @@ test "wakeMs" {
     // Rounded up, so the wake never comes before the shader is due.
     try testing.expectEqual(34, s.wakeMs(33_300_000));
     try testing.expectEqual(1000, s.wakeMs(std.time.ns_per_s));
+}
+
+test "backgroundLayers" {
+    const testing = std.testing;
+    try testing.expectEqual(0, backgroundLayers(&.{}));
+    try testing.expectEqual(0, backgroundLayers(&.{ false, true }));
+    try testing.expectEqual(2, backgroundLayers(&.{ true, true, false, true }));
+    try testing.expectEqual(4, backgroundLayers(&.{ true, true, true, true, true }));
+}
+
+test "stageSize" {
+    const testing = std.testing;
+    {
+        const width, const height = stageSize(1001, 601, 1);
+        try testing.expectEqual(1001, width);
+        try testing.expectEqual(601, height);
+    }
+    {
+        const width, const height = stageSize(1000, 600, 4);
+        try testing.expectEqual(250, width);
+        try testing.expectEqual(150, height);
+    }
+    {
+        // Rounded up, so the enlarged output covers the screen.
+        const width, const height = stageSize(1001, 601, 3);
+        try testing.expectEqual(334, width);
+        try testing.expectEqual(201, height);
+    }
 }

@@ -18,6 +18,27 @@ now: Timestamp,
 /// can draw more often on a faster display.
 draw_interval_ms: u64,
 
+/// The time between the display's refreshes, null if it isn't known.
+refresh_interval_ns: ?u64 = null,
+
+/// Whether the terminal is focused.
+focused: bool = true,
+
+/// `custom-shader-animation`.
+animation: configpkg.CustomShaderAnimation = .true,
+
+/// True while the shaders animate: always with `custom-shader-animation =
+/// always`, while the terminal is focused with `true`, and never with
+/// `false`. While they don't, no shader is `due` except one that hasn't
+/// run yet.
+pub fn animating(self: CustomShaderSchedule) bool {
+    return switch (self.animation) {
+        .false => false,
+        .true => self.focused,
+        .always => true,
+    };
+}
+
 /// The frame rate cap of a shader, its `fps`. `0` means uncapped.
 pub fn fps(self: CustomShaderSchedule, options: Options) u8 {
     _ = self;
@@ -31,6 +52,15 @@ pub fn intervalNs(self: CustomShaderSchedule, options: Options) i96 {
     const value = self.fps(options);
     if (value == 0) return 0;
     return @divTrunc(std.time.ns_per_s, @as(i96, value));
+}
+
+/// True if the display link should wake us on every refresh: the shader
+/// is uncapped, or its frame rate is at or above the display's refresh
+/// rate or too high for the animation timer to keep up.
+pub fn everyRefresh(self: CustomShaderSchedule, options: Options) bool {
+    const draw_ns: i96 = self.draw_interval_ms * std.time.ns_per_ms;
+    const refresh_ns: i96 = self.refresh_interval_ns orelse 0;
+    return self.intervalNs(options) <= @max(draw_ns, refresh_ns);
 }
 
 /// Nanoseconds until a shader that last ran at `last_run` is due, zero
@@ -67,12 +97,16 @@ pub fn runTime(
     return last.addDuration(.{ .nanoseconds = interval });
 }
 
-/// True if a shader that last ran at `last_run` should run now.
+/// True if a shader that last ran at `last_run` should run now. While the
+/// shaders aren't `animating`, only a shader that hasn't run yet is due,
+/// so that its output exists: the others keep their last output until
+/// what they read changes, and the renderer runs them for that.
 pub fn due(
     self: CustomShaderSchedule,
     options: Options,
     last_run: ?Timestamp,
 ) bool {
+    if (!self.animating()) return last_run == null;
     return self.dueInNs(options, last_run) <= self.tickSlackNs();
 }
 
@@ -122,6 +156,70 @@ test "intervalNs" {
     try testing.expectEqual(8, s.wakeMs(s.intervalNs(.{ .fps = 240 })));
 }
 
+test "everyRefresh" {
+    const testing = std.testing;
+    const s = testSchedule(0);
+    try testing.expect(s.everyRefresh(.{}));
+    try testing.expect(s.everyRefresh(.{ .fps = 240 }));
+    // 125 fps is exactly the 8 ms draw interval.
+    try testing.expect(s.everyRefresh(.{ .fps = 125 }));
+    try testing.expect(!s.everyRefresh(.{ .fps = 60 }));
+
+    // On a 60 Hz display, any cap at or above 60 follows the display.
+    var slow = s;
+    slow.refresh_interval_ns = 16_666_667;
+    try testing.expect(slow.everyRefresh(.{ .fps = 60 }));
+    try testing.expect(slow.everyRefresh(.{ .fps = 90 }));
+    try testing.expect(!slow.everyRefresh(.{ .fps = 59 }));
+
+    // A fast display can also pace a shader at the timer's limit.
+    var fast = s;
+    fast.refresh_interval_ns = 6_944_444;
+    try testing.expect(fast.everyRefresh(.{ .fps = 125 }));
+    try testing.expect(!fast.everyRefresh(.{ .fps = 120 }));
+}
+
+test "a fast display can draw more often than the timer" {
+    const testing = std.testing;
+    var s = testSchedule(0);
+    s.refresh_interval_ns = 6_944_444; // 144 Hz
+    for ([_]u8{ 0, 144, 255 }) |rate| {
+        const options: Options = .{ .fps = rate };
+        var last = s.now;
+        for (0..144) |_| {
+            s.now = s.now.addDuration(.{ .nanoseconds = s.refresh_interval_ns.? });
+            try testing.expect(s.due(options, last));
+            last = s.runTime(options, last);
+        }
+    }
+}
+
+/// How often a shader runs in a second of draws `tick_ns` apart.
+fn testRuns(refresh_ns: ?u64, tick_ns: i96, rate: u8) usize {
+    var s = testSchedule(0);
+    s.refresh_interval_ns = refresh_ns;
+    const options: Options = .{ .fps = rate };
+    var last = s.now;
+    var runs: usize = 0;
+    while (s.now.nanoseconds + tick_ns <= std.time.ns_per_s) {
+        s.now = s.now.addDuration(.{ .nanoseconds = tick_ns });
+        if (!s.due(options, last)) continue;
+        last = s.runTime(options, last);
+        runs += 1;
+    }
+    return runs;
+}
+
+test "fps holds whatever the display's refresh rate" {
+    const testing = std.testing;
+    // On a still faster display, 240 Hz.
+    try testing.expectEqual(144, testRuns(4_166_666, 4_166_666, 144));
+    // The known refresh rate, 60 Hz, is wrong: it's 144 Hz.
+    try testing.expectEqual(60, testRuns(16_666_666, 6_944_444, 60));
+    // Unknown, and terminal output draws far more often.
+    try testing.expectEqual(125, testRuns(null, 1_500_000, 125));
+}
+
 test "due" {
     const testing = std.testing;
     const s = testSchedule(1_000);
@@ -139,6 +237,26 @@ test "due" {
     try testing.expect(s.due(options, at(904)));
     try testing.expect(!s.due(options, at(905)));
     try testing.expect(s.due(options, at(800)));
+
+    // Not animating: only a shader that never ran is due.
+    var stopped = s;
+    stopped.animation = .false;
+    try testing.expect(stopped.due(options, null));
+    try testing.expect(!stopped.due(options, at(800)));
+    try testing.expect(!stopped.due(.{}, at(999)));
+}
+
+test "animating" {
+    const testing = std.testing;
+    var s = testSchedule(60_000);
+    try testing.expect(s.animating());
+    s.focused = false;
+    try testing.expect(!s.animating());
+    s.animation = .always;
+    try testing.expect(s.animating());
+    s.animation = .false;
+    s.focused = true;
+    try testing.expect(!s.animating());
 }
 
 test "runTime" {

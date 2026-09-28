@@ -1,3 +1,4 @@
+const std = @import("std");
 const c = @import("c.zig").c;
 
 pub const DisplayLink = opaque {
@@ -32,6 +33,36 @@ pub const DisplayLink = opaque {
 
     pub fn isRunning(self: *DisplayLink) bool {
         return c.CVDisplayLinkIsRunning(@ptrCast(self)) != 0;
+    }
+
+    /// The time between refreshes of the current display, in
+    /// nanoseconds, or null if it isn't known.
+    pub fn nominalRefreshPeriodNs(self: *DisplayLink) ?u64 {
+        return periodNs(c.CVDisplayLinkGetNominalOutputVideoRefreshPeriod(@ptrCast(self)));
+    }
+
+    /// The time between refreshes of the given display, in nanoseconds,
+    /// or null if it isn't known. This doesn't need a display link of
+    /// its own to be bound to the display first, so it is right as soon
+    /// as the display is known.
+    pub fn displayRefreshPeriodNs(display_id: c.CGDirectDisplayID) ?u64 {
+        var result: ?*DisplayLink = null;
+        if (c.CVDisplayLinkCreateWithCGDisplay(
+            display_id,
+            @ptrCast(&result),
+        ) != c.kCVReturnSuccess) return null;
+        const link = result orelse return null;
+        defer link.release();
+        return link.nominalRefreshPeriodNs();
+    }
+
+    fn periodNs(period: c.CVTime) ?u64 {
+        if (period.flags & c.kCVTimeIsIndefinite != 0) return null;
+        if (period.timeValue <= 0 or period.timeScale <= 0) return null;
+        return @intCast(@divTrunc(
+            @as(i128, period.timeValue) * std.time.ns_per_s,
+            period.timeScale,
+        ));
     }
 
     pub fn setCurrentCGDisplay(

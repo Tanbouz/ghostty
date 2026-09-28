@@ -247,6 +247,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         display_link: if (DisplayLink != void) ?*DisplayLink else void =
             if (DisplayLink != void) null else {},
 
+        /// The time between refreshes of the display that `display_link`
+        /// follows, null if it isn't known, such as without a display
+        /// link. Only written with `draw_mutex` held.
+        refresh_interval_ns: ?u64 = null,
+
         /// Health of the most recently completed frame.
         health: std.atomic.Value(Health) = .{ .raw = .healthy },
 
@@ -1303,15 +1308,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// them.
         fn animationWakeLocked(self: *const Self) ?AnimationWake {
             // Custom shaders animate by redrawing when the next one is
-            // due, gated by configuration and focus.
+            // due, while they animate at all, see
+            // `CustomShaderSchedule.animating`.
             const shader_delay: ?u64 = shader: {
                 if (!self.has_custom_shaders) break :shader null;
-                const interval = self.customShaderWakeMs(self.customShaderSchedule());
-                break :shader switch (self.config.custom_shader_animation) {
-                    .false => null,
-                    .always => interval,
-                    .true => if (self.focused) interval else null,
-                };
+                const schedule = self.customShaderSchedule();
+                if (!schedule.animating()) break :shader null;
+                break :shader self.customShaderWakeMs(schedule);
             };
 
             // Kitty animations tick during updateFrame; between
@@ -1346,10 +1349,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The schedule of the custom shaders right now, see
         /// `CustomShaderSchedule`.
         fn customShaderSchedule(self: *const Self) CustomShaderSchedule {
-            _ = self;
             return .{
                 .now = .now(global.io(), .awake),
                 .draw_interval_ms = draw_interval_ms,
+                .refresh_interval_ns = self.refresh_interval_ns,
+                .focused = self.focused,
+                .animation = self.config.custom_shader_animation,
             };
         }
 
@@ -1397,16 +1402,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// `fps` interval has passed since it last ran; every
         /// shader after it runs too, because its input changed.
         ///
-        /// Only draws for custom shader animation are throttled. With
-        /// vsync, the display link fires at the display's refresh rate
-        /// regardless of our animation wake delay, so this is where
-        /// the `fps` option takes effect.
+        /// Only draws for custom shader animation are throttled. A draw
+        /// can come before any shader is due, from a display link tick
+        /// while it runs for new cells or images, a Kitty animation or an
+        /// uncapped shader, so every draw checks which shaders are due
+        /// here. While the shaders don't animate, none is due (see
+        /// `CustomShaderSchedule.due`), so a draw only for a Kitty
+        /// animation runs no shader and is skipped. A new Kitty animation
+        /// frame is a new image, so like new cells it runs every active
+        /// shader once, while background layers stay on their own `fps`.
         fn customShaderFirstDue(self: *const Self) usize {
             const stages = self.custom_shader_stages.items;
             if (stages.len != self.shaders.post_pipelines.len) return 0;
-            const wake = self.animationWakeLocked() orelse return 0;
-            // Kitty graphics animations must never be throttled.
-            if (wake.kind != .draw) return 0;
+            // Without an animation, nothing throttles the draw. A Kitty
+            // animation frame is a new image, which never gets here.
+            if (self.animationWakeLocked() == null) return 0;
             const schedule = self.customShaderSchedule();
             for (stages, 0..) |stage, i| {
                 if (schedule.due(self.customShaderOptions(i), stage.last_run)) return i;
@@ -1567,7 +1577,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Create the display link if needed, then ask it to match the
         /// current surface state: bound to `display_id` if one is given,
         /// and running only while the surface is visible and has
-        /// something to draw (rebuilt cells or a running animation).
+        /// something to draw (rebuilt cells or images, a Kitty animation, or a custom
+        /// shader that wants every refresh, see `displayLinkWanted`).
         ///
         /// `draw_now` is required the first time this is called, since
         /// creating the link needs the handle its callback will notify.
@@ -1609,20 +1620,60 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (display_id) |id| display_link.setDisplay(id);
 
-            // Only vsync if we have cell or image changes or animation, and never
-            // for a window that isn't visible. The animation depends on the
-            // custom shader stages, and a draw on the main thread can
-            // rebuild them, so decide under the draw mutex.
+            // Which custom shaders need the display link depends on the
+            // display's refresh rate, see `CustomShaderSchedule.everyRefresh`.
+            // A display ID of zero means no display, as for `setDisplay`.
+            const refresh_interval_ns = if (display_id) |id| id: {
+                if (id == 0) break :id self.refresh_interval_ns;
+                break :id DisplayLink.displayRefreshPeriodNs(id);
+            } else if (self.refresh_interval_ns == null)
+                display_link.nominalRefreshPeriodNs()
+            else
+                self.refresh_interval_ns;
+
+            // Whether the display link is wanted depends on the custom
+            // shader stages, and a draw on the main thread can rebuild
+            // them, so decide under the draw mutex.
             const should_run = wanted: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
-                break :wanted self.visible and
-                    (self.cells_rebuilt or
-                        self.images_rebuilt or
-                        self.animationWakeLocked() != null);
+                self.refresh_interval_ns = refresh_interval_ns;
+                break :wanted self.displayLinkWanted();
             };
 
             display_link.setRunning(should_run);
+        }
+
+        /// True if draws should follow the display link: there are new
+        /// cells or images to present, a Kitty animation is next due, or a custom
+        /// shader wants every refresh. Shaders with a lower `fps` are
+        /// woken by the animation timer instead, so the display link
+        /// doesn't wake us on every refresh with nothing due. Must be
+        /// called with `draw_mutex` held.
+        fn displayLinkWanted(self: *const Self) bool {
+            // Non-visible windows never vsync
+            if (!self.visible) return false;
+            if (self.cells_rebuilt or self.images_rebuilt) return true;
+            const wake = self.animationWakeLocked() orelse return false;
+            // Kitty graphics animations are never throttled.
+            if (wake.kind != .draw) return true;
+            const schedule = self.customShaderSchedule();
+            for (0..self.shaders.post_pipelines.len) |i| {
+                if (schedule.everyRefresh(self.customShaderOptions(i))) return true;
+            }
+            return false;
+        }
+
+        /// Whether the render thread should resync the display link after a
+        /// draw. Sync draws come from the main thread, which must never
+        /// touch the display link.
+        fn displayLinkNeedsSync(self: *const Self, sync: bool) bool {
+            if (comptime DisplayLink == void) return false;
+            if (sync) return false;
+
+            // Only stop on a refresh with nothing to draw. More cells
+            // may come before then, and restarting the link is expensive.
+            return self.hasVsync() and !self.displayLinkWanted();
         }
 
         /// Set the new font grid.
@@ -2053,10 +2104,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The body of `drawFrame`. Must be called with `draw_mutex` held.
         ///
         /// Returns true if the display link should be resynced once the
-        /// draw mutex is released. This is only ever true on the no-redraw
-        /// path, which a sync draw never takes. Sync draws come from the
-        /// main thread, so this keeps `syncDisplayLink` on the render
-        /// thread as its contract requires.
+        /// draw mutex is released. This is never true for a sync draw.
+        /// Sync draws come from the main thread, so this keeps
+        /// `syncDisplayLink` on the render thread as its contract requires.
         fn drawFrameLocked(
             self: *Self,
             sync: bool,
@@ -2120,11 +2170,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.animationWakeLocked() != null or
                 sync;
 
-            // A redraw for custom shader animation alone only runs the
-            // shaders that are due. If none is, wait for the next frame
-            // and keep the display link running. Anything else runs
-            // them all, including the first frame, when the shaders
-            // haven't been initialized yet.
+            // A redraw for animation alone, of the custom shaders or of a
+            // Kitty image between its frames, only runs the shaders that
+            // are due. If none is, such as while the shaders don't
+            // animate, wait for the next frame (and stop the display link
+            // if nothing wants it any more).
+            // Anything else runs them all, including the first frame,
+            // when the shaders haven't been initialized yet, and a new
+            // Kitty animation frame, which changes what they read.
             const animation_only = !(size_changed or
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
@@ -2137,7 +2190,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 0;
             if (animation_only and
                 self.shaders.post_pipelines.len > 0 and
-                first_stage >= self.shaders.post_pipelines.len) return false;
+                first_stage >= self.shaders.post_pipelines.len)
+                return self.displayLinkNeedsSync(sync);
 
             if (!needs_redraw) {
                 // Ask our caller to resync the display link once the draw

@@ -3311,7 +3311,10 @@ keybind: Keybinds = .{},
 ///     effects, last.
 ///
 ///     This only limits animation. When the terminal contents change,
-///     every shader runs immediately.
+///     every shader runs immediately. That holds while the shaders don't
+///     animate too, such as in an unfocused terminal: each change,
+///     including a new frame of an animated image, runs them once so they
+///     show it, and nothing else runs them.
 ///
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader": CustomShaders = .{},

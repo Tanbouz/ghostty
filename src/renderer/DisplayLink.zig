@@ -156,6 +156,21 @@ pub fn isRunning(self: *DisplayLink) bool {
     return self.link.isRunning();
 }
 
+/// The time between refreshes of the display the link is bound to, in
+/// nanoseconds, or null if it isn't known. This reads the display the
+/// link has been bound to so far, and a display requested with
+/// `setDisplay` is only bound shortly after, on the main thread. Use
+/// `displayRefreshPeriodNs` for a display that was just requested.
+pub fn nominalRefreshPeriodNs(self: *DisplayLink) ?u64 {
+    return self.link.nominalRefreshPeriodNs();
+}
+
+/// The time between refreshes of the given CGDirectDisplayID, in
+/// nanoseconds, or null if it isn't known. Can be called from any thread.
+pub fn displayRefreshPeriodNs(display_id: u32) ?u64 {
+    return macos.video.DisplayLink.displayRefreshPeriodNs(display_id);
+}
+
 /// Request that the link run, or stop running. Never blocks.
 ///
 /// The change is applied shortly after on the main thread. Until then

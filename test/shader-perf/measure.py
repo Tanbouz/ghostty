@@ -12,11 +12,21 @@ rounds so drift in clocks and temperature affects them all equally:
         plain.conf tuned.conf
 
 Each run is under a workload, see WORKLOADS, and --workload picks them.
-The focus a workload needs is set after Ghostty starts. Leave the machine
-alone while it runs.
+With --check, only the workloads a config has expected rates for are run,
+and the rates checked. They come from comment lines in it such as:
+
+    # expect idle: shaders=1,15,30,0 fps=29..32 draws<=36
+
+A value is `key=value` (within --tolerance), `key=low..high`, `key<=value`
+or `key>=value`. `shaders=` lists one value or range per custom shader.
+The focus a workload needs is checked too, so a run that lost focus, for
+example to a click elsewhere, fails instead of giving wrong numbers. Leave
+the machine alone while it runs.
 
 The frame statistics come from Ghostty itself (GHOSTTY_RENDERER_STATS);
-builds without them get only power numbers. Power comes from powermetrics,
+builds without them get only power numbers. A config that a build can't
+load, such as one with the fork's options in an upstream build, is skipped
+for that build. Power comes from powermetrics,
 which needs sudo without a password, for example with this line in
 /etc/sudoers.d/powermetrics:
 
@@ -31,6 +41,7 @@ import os
 import plistlib
 import platform
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -68,7 +79,35 @@ WORKLOADS = {
     ),
     # Nothing happens, and no Ghostty window is focused.
     "unfocused": ("direct:/bin/cat", False),
+    # Nothing happens after the config is reloaded once.
+    "reload": ("direct:/bin/cat", True),
+    # The cursor jumps once, before measuring, and then nothing happens.
+    "jump": ("/bin/sh -c 'sleep 4; printf \"\\033[20;60H\"; exec cat'", True),
+    # Once, before measuring, the cursor stops at the start of a line for
+    # an instant, as it does on enter until the shell has written its prompt.
+    "enter": (
+        "/bin/sh -c 'sleep 4; printf \"\\033[20;80H\"; sleep 1;"
+        " printf \"\\033[21;1H\"; sleep 0.03; printf \"\\033[21;20H\"; exec cat'",
+        True,
+    ),
+    # Every 4 seconds a character is typed, over the one before.
+    "wake": (
+        "/bin/sh -c 'while :; do sleep 4; printf \"x\\b\"; done'",
+        True,
+    ),
+    # The window gets narrower once, before measuring, and then nothing
+    # happens.
+    "resize": (
+        "/bin/sh -c 'sleep 4; printf \"\\033[8;45;100t\"; exec cat'",
+        True,
+    ),
+    # Nothing happens, on battery or in Low Power Mode. Skipped otherwise.
+    "battery": ("direct:/bin/cat", True),
 }
+
+# Workloads that only check something, so configs that expect nothing of them
+# skip them.
+CHECKS = {"reload", "jump", "enter", "wake", "resize", "battery"}
 
 # How long after starting Ghostty to set the focus, in seconds.
 FOCUS_DELAY = 2
@@ -221,7 +260,101 @@ def focus(app, focused):
     subprocess.run(["open", "-a", target], check=False)
 
 
-def run(app, config, workload, args, power):
+def saving_power():
+    """Whether the Mac runs on battery or in Low Power Mode, when
+    custom-shader-power-saving-fps applies."""
+    if platform.system() != "Darwin":
+        return False
+    source, settings = (
+        subprocess.run(["pmset", "-g", *args], capture_output=True, text=True).stdout
+        for args in (["batt"], [])
+    )
+    return "'Battery Power'" in source or bool(
+        re.search(r"^\s*lowpowermode\s+1", settings, re.M)
+    )
+
+
+# Prints the number of the window of the process given as argument.
+WINDOW_ID = """
+ObjC.import("CoreGraphics");
+function run([pid]) {
+  const list = ObjC.deepUnwrap(
+    ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)));
+  const mine = list.filter(
+    (w) => w.kCGWindowOwnerPID == pid && w.kCGWindowLayer == 0);
+  return mine.length ? mine[0].kCGWindowNumber : "";
+}
+"""
+
+
+def screenshot(pid, path):
+    """Saves a picture of the window of a process, to look for what the
+    rates don't show, such as a scene that's cropped or upside down, or a
+    trail that isn't cleared. Needs the Screen Recording permission."""
+    window = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", WINDOW_ID, str(pid)],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if not window or subprocess.run(
+        ["screencapture", "-x", "-o", "-l", window, str(path)],
+        capture_output=True,
+    ).returncode:
+        print(
+            f"no screenshot for {path}: does the terminal app running this"
+            " have the Screen Recording permission?",
+            file=sys.stderr,
+        )
+
+
+def marked(path):
+    """The part of a picture that has the color of shaders/mark.glsl, in
+    percent."""
+    with tempfile.NamedTemporaryFile(suffix=".bmp") as bmp:
+        subprocess.run(
+            ["sips", "-s", "format", "bmp", str(path), "--out", bmp.name],
+            capture_output=True, check=True,
+        )
+        data = Path(bmp.name).read_bytes()
+    start = int.from_bytes(data[10:14], "little")
+    width = int.from_bytes(data[18:22], "little")
+    height = abs(int.from_bytes(data[22:26], "little", signed=True))
+    size = int.from_bytes(data[28:30], "little") // 8
+    stride = (width * size + 3) // 4 * 4
+    # Every 8th pixel of every 8th row is plenty.
+    hits = total = 0
+    for y in range(0, height, 8):
+        for x in range(0, width, 8):
+            blue, green, red = data[(i := start + y * stride + x * size):i + 3]
+            hits += red > 180 and blue > 180 and green < 100
+            total += 1
+    return round(100 * hits / total, 2)
+
+
+def loads(app, config):
+    """Whether `app` accepts `config`. Upstream builds don't have the
+    fork's options."""
+    return subprocess.run(
+        [app, "+validate-config", f"--config-file={Path(config).resolve()}"],
+        capture_output=True,
+    ).returncode == 0
+
+
+def is_front(pid):
+    """1 if the process is the active app, else 0. None if unknown."""
+    if platform.system() != "Darwin":
+        return None
+    front = subprocess.run(
+        ["lsappinfo", "front"], capture_output=True, text=True
+    ).stdout.strip()
+    info = subprocess.run(
+        ["lsappinfo", "info", "-only", "pid", front],
+        capture_output=True, text=True,
+    ).stdout
+    match = re.search(r"=(\d+)", info)
+    return int(int(match.group(1)) == pid) if match else None
+
+
+def run(app, config, workload, args, power, picture=None):
     with (
         tempfile.NamedTemporaryFile("w+", suffix=".log") as log,
         tempfile.TemporaryDirectory() as tmp,
@@ -235,7 +368,10 @@ def run(app, config, workload, args, power):
         try:
             time.sleep(FOCUS_DELAY)
             focus(app, WORKLOADS[workload][1])
+            if workload == "reload":
+                proc.send_signal(signal.SIGUSR2)
             time.sleep(args.warmup)
+            front = [is_front(proc.pid)]
             printed, started = count.stat().st_size, time.monotonic()
             if power:
                 result = sample_power(args.seconds, proc.pid)
@@ -248,11 +384,78 @@ def run(app, config, workload, args, power):
                     printed * big.stat().st_size / 1e6
                     / (time.monotonic() - started), 2,
                 )
+            front.append(is_front(proc.pid))
+            if picture:
+                screenshot(proc.pid, picture)
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+        # Builds without frame statistics don't log their focus.
+        if None not in front:
+            result["focused"] = sum(front) / len(front)
         result.update(parse_stats(log.name, FOCUS_DELAY + args.warmup))
+    if picture and picture.exists():
+        result["marked"] = marked(picture)
+    if result.get("focused", wanted := float(WORKLOADS[workload][1])) != wanted:
+        print(f"WRONG FOCUS: {config} {workload} {app}", file=sys.stderr)
     return result
+
+
+def parse_expectations(config):
+    """Reads the `# expect <workload>: ...` lines of a config, as a dict
+    of workload to a list of (key, op, low, high)."""
+    expectations = {}
+    for line in Path(config).read_text().splitlines():
+        match = re.match(r"\s*#\s*expect\s+(\w+)\s*:(.*)$", line)
+        if not match:
+            continue
+        checks = expectations.setdefault(match.group(1), [])
+        for item in match.group(2).split():
+            parts = re.match(r"(\w+)(<=|>=|=)([\d.,]+)$", item)
+            if not parts:
+                sys.exit(f"{config}: can't read expectation {item!r}")
+            key, op, value = parts.groups()
+            if key == "shaders":
+                for i, v in enumerate(value.split(",")):
+                    checks.append((f"shader{i}", op, *bounds(v)))
+                checks.append(("shader_count", "=", i + 1, i + 1))
+            else:
+                checks.append((key, op, *bounds(value)))
+    return expectations
+
+
+def bounds(value):
+    """A value or a range `low..high`, as (low, high)."""
+    low, _, high = value.partition("..")
+    return float(low), float(high or low)
+
+
+def check(mean, checks, focused, tolerance):
+    """Returns the failed checks as messages."""
+    failures = []
+    checks = checks + [("focused", "=", float(focused), float(focused))]
+    for key, op, low, high in checks:
+        value = mean.get(key)
+        if value is None and key == "marked":
+            continue
+        if value is None:
+            failures.append(f"{key} missing")
+            continue
+        if op == "<=":
+            ok = value <= high
+        elif op == ">=":
+            ok = value >= low
+        else:
+            # A single rate gets a relative tolerance of at least half a
+            # frame a second.
+            slack = 0.0
+            if low == high and key not in ("focused", "shader_count"):
+                slack = max(high * tolerance, 0.5)
+            ok = low - slack <= value <= high + slack
+        if not ok:
+            expected = f"{low:g}" if low == high else f"{low:g}..{high:g}"
+            failures.append(f"{key}={value:g}, expected {op}{expected}")
+    return failures
 
 
 def baseline(args):
@@ -287,16 +490,44 @@ def main():
         "--workload", action="append", choices=[*WORKLOADS, "all"],
         help="what the terminal does, repeat to run several (default: idle)",
     )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="only run what the configs' `# expect` lines cover, and check it",
+    )
+    parser.add_argument(
+        "--tolerance", type=float, default=0.1,
+        help="relative tolerance of exact expected values (default: 0.1)",
+    )
+    parser.add_argument(
+        "--screenshots", type=Path, metavar="DIR",
+        help="save a picture of the window at the end of each run (macOS)",
+    )
     parser.add_argument("--output", help="also write each run as JSON lines")
     args = parser.parse_args()
     apps = args.app or [default_app()]
     workloads = args.workload or ["idle"]
     if "all" in workloads:
         workloads = list(WORKLOADS)
+    if "battery" in workloads and not saving_power():
+        print(
+            "skipping battery: unplug the Mac or turn on Low Power Mode",
+            file=sys.stderr,
+        )
+        workloads.remove("battery")
+    if args.screenshots and platform.system() != "Darwin":
+        parser.error("--screenshots only works on macOS")
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
 
     power = power_available()
     if not power:
         print("powermetrics unavailable, skipping power", file=sys.stderr)
+
+    # Skip the configs a build can't load rather than measure it with part
+    # of the config.
+    skipped = {(a, c) for a in apps for c in args.configs if not loads(a, c)}
+    for app, config in sorted(skipped):
+        print(f"skipping {config}: {app} can't load it", file=sys.stderr)
 
     results = {}
     runs = []
@@ -308,8 +539,17 @@ def main():
         for workload in workloads:
             for config in args.configs:
                 for app in apps:
-                    result = run(app, config, workload, args, power)
+                    if (app, config) in skipped:
+                        continue
+                    if (args.check or workload in CHECKS) and (
+                        workload not in parse_expectations(config)
+                    ):
+                        continue
                     key = (label(app), Path(config).stem, workload)
+                    picture = args.screenshots and args.screenshots / (
+                        "-".join(k.replace("/", "_") for k in key) + f"-{n + 1}.png"
+                    )
+                    result = run(app, config, workload, args, power, picture)
                     results.setdefault(key, []).append(result)
                     runs.append({
                         "app": app, "config": config, "workload": workload,
@@ -356,6 +596,23 @@ def main():
             f"{statistics.mean(baselines):.1f} mW. It varies by tens of mW "
             "between samples, so compare runs rather than subtracting it.",
         )
+
+    if args.check:
+        failed = False
+        print()
+        for (app, name, workload), mean in means.items():
+            config = next(c for c in args.configs if Path(c).stem == name)
+            checks = parse_expectations(config).get(workload)
+            if checks is None:
+                continue
+            failures = check(mean, checks, WORKLOADS[workload][1], args.tolerance)
+            failed = failed or bool(failures)
+            status = "FAIL" if failures else "pass"
+            if "marked" not in mean and any(key == "marked" for key, *_ in checks):
+                failures.append("the picture wasn't checked, see --screenshots")
+                status = "FAIL" if status == "FAIL" else "part"
+            print(f"{status} {name} {workload} {app}: " + ("; ".join(failures) or "ok"))
+        sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

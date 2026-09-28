@@ -3290,7 +3290,7 @@ keybind: Keybinds = .{},
 ///     custom-shader = path:scenery.glsl,background:true,downscale:3,fps:1
 ///     custom-shader = path:waves.glsl,background:true,downscale:3,fps:30
 ///     custom-shader = crt.glsl
-///     custom-shader = path:cursor.glsl,cursor-fps:60
+///     custom-shader = path:cursor.glsl,cursor-fps:60,cursor-only:true
 ///
 /// A path that itself looks like options, such as a file named `fps:30` or
 /// `a,fps:30.glsl`, must be written as `path:"fps:30"`.
@@ -3314,8 +3314,9 @@ keybind: Keybinds = .{},
 ///
 ///     This only limits animation. When the terminal contents change,
 ///     every shader runs immediately, except background shaders (see
-///     below). That holds while the shaders don't animate too, such as in
-///     an unfocused terminal: each change, including a new frame of an
+///     below) and `cursor-only` shaders while they're skipped. That
+///     holds while the shaders don't animate too, such as in an
+///     unfocused terminal: each change, including a new frame of an
 ///     animated image, runs them once so they show it, and nothing else
 ///     runs them.
 ///
@@ -3326,10 +3327,20 @@ keybind: Keybinds = .{},
 ///     time. With no value (default), `fps` is always used. A value of `0`
 ///     is uncapped, like for `fps`.
 ///
-///   * `cursor-duration` - How long `cursor-fps` applies after the cursor
-///     moves or changes, such as `500ms` or `2s`, in the same format as
-///     `undo-timeout`. Set it to at least the length of the effect.
-///     Default `1s`.
+///   * `cursor-only` - Set to `true` for a cursor effect, such as a trail,
+///     that leaves the terminal unchanged once its animation ends. The
+///     shader then only runs for `cursor-duration` after the cursor
+///     moves or changes (at its `cursor-fps`, if set) and is skipped
+///     the rest of the time. Without it, the shader keeps running over the
+///     whole window even when nothing moves, and keeps the GPU busy. When
+///     the duration ends, the window is drawn once more without the
+///     shader, even if unfocused or idle, which clears whatever it drew
+///     last. Ignored for background shaders. Default `false`.
+///
+///   * `cursor-duration` - How long `cursor-fps` and `cursor-only` apply
+///     after the cursor moves or changes, such as `500ms` or `2s`, in the
+///     same format as `undo-timeout`. Set it to at least the length of the
+///     effect, or `cursor-only` cuts it short. Default `1s`.
 ///
 ///   * `background` - Set to `true` to draw the shader behind the terminal
 ///     instead of over it. See below. Default `false`.
@@ -3353,9 +3364,11 @@ keybind: Keybinds = .{},
 ///     resolution.
 ///   * `iChannel0` of the first background shader is the full-size terminal
 ///     from a few frames earlier, not the one being drawn, and it includes
-///     the background's last output. It's empty right after a resize. If
-///     every custom shader is a background shader there is no such
-///     terminal, and `iChannel0` has no defined contents, so don't read it.
+///     the background's last output. It's empty right after a resize.
+///     While no other custom shader runs, because there is none or
+///     `cursor-only` skips them all, there is no such terminal, and just
+///     after one starts it can still be an old one. `iChannel0` then has
+///     no defined contents, so only read it with a shader that always runs.
 ///   * The output should be opaque. `background-opacity` is applied to it
 ///     the same way it is to the background color. With a `macos-glass`
 ///     style of `background-blur` the background color isn't drawn, and
@@ -5859,7 +5872,7 @@ pub const CustomShaders = struct {
         var list: Self = .{};
         try list.parseCLI(alloc, "a.glsl");
         try list.parseCLI(alloc, "path:?b.glsl, fps:30, background:true, downscale:3");
-        try list.parseCLI(alloc, "fps:20,cursor-fps:60,path:\"c, d.glsl\"");
+        try list.parseCLI(alloc, "fps:20,cursor-fps:60,path:\"c, d.glsl\",cursor-only:true");
         try list.parseCLI(alloc, "e,f:g.glsl");
         try testing.expectEqual(@as(usize, 4), list.value.items.len);
 
@@ -5876,6 +5889,8 @@ pub const CustomShaders = struct {
         try testing.expectEqualStrings("c, d.glsl", items[2].path.required);
         try testing.expectEqual(@as(u8, 20), items[2].options.fps);
         try testing.expectEqual(@as(?u8, 60), items[2].options.@"cursor-fps");
+        try testing.expect(items[2].options.@"cursor-only");
+        try testing.expect(!items[1].options.@"cursor-only");
         try testing.expectEqual(std.time.ns_per_s, items[2].options.@"cursor-duration".duration);
 
         // A bare path can contain commas and colons.
@@ -5926,6 +5941,7 @@ pub const CustomShaders = struct {
         try list.parseCLI(alloc, "path:?c.glsl, downscale:3, background:true, cursor-fps:60, fps:30");
         try list.parseCLI(alloc, "path:d.glsl,fps:0");
         try list.parseCLI(alloc, "path:\"d,fps:1\"");
+        try list.parseCLI(alloc, "path:e.glsl,cursor-only:true");
         try list.parseCLI(alloc, "path:f.glsl,cursor-duration:1s500ms");
         try list.parseCLI(alloc, "path:g.glsl,cursor-duration:0");
         try list.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
@@ -5935,6 +5951,7 @@ pub const CustomShaders = struct {
                 "a = path:\"?c.glsl\",fps:30,cursor-fps:60,background:true,downscale:3\n" ++
                 "a = d.glsl\n" ++
                 "a = path:\"d,fps:1\"\n" ++
+                "a = path:\"e.glsl\",cursor-only:true\n" ++
                 "a = path:\"f.glsl\",cursor-duration:1s 500ms\n" ++
                 "a = path:\"g.glsl\",cursor-duration:0\n",
             buf.written(),
@@ -5973,6 +5990,7 @@ pub const CustomShader = struct {
         @"cursor-fps": ?u8 = null,
         background: bool = false,
         downscale: u8 = 1,
+        @"cursor-only": bool = false,
         @"cursor-duration": Duration = .{ .duration = std.time.ns_per_s },
     };
 
@@ -5990,6 +6008,7 @@ pub const CustomShader = struct {
         @"cursor-fps": ?u8 = null,
         background: bool = false,
         downscale: u8 = 1,
+        @"cursor-only": bool = false,
         @"cursor-duration": Duration = .{ .duration = std.time.ns_per_s },
     };
 

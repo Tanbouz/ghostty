@@ -114,6 +114,38 @@ pub fn everyRefresh(self: CustomShaderSchedule, options: Options) bool {
     return self.intervalNs(options) <= @max(draw_ns, refresh_ns);
 }
 
+/// False if a shader is skipped right now because of its `cursor-only`
+/// option: the cursor hasn't changed within
+/// its `cursor-duration`, so its output would be its input.
+/// Background layers are always active.
+pub fn active(
+    self: CustomShaderSchedule,
+    options: Options,
+    background: bool,
+) bool {
+    if (!options.@"cursor-only" or background) return true;
+    return self.cursorActive(options);
+}
+
+/// Nanoseconds until whether a shader is `active` differs from
+/// `was_active`, what it was at the last draw, zero or less if it does
+/// already, or null if it doesn't change by itself. A `cursor-only`
+/// shader stops being active when its `cursor-duration` ends,
+/// and the screen keeps its last output until a frame is drawn without
+/// it, so that frame is due then. It only becomes active again on a
+/// cursor change, which comes with a terminal change and so a frame of
+/// its own.
+pub fn activeChangeInNs(
+    self: CustomShaderSchedule,
+    options: Options,
+    background: bool,
+    was_active: bool,
+) ?i96 {
+    if (self.active(options, background) != was_active) return 0;
+    if (!was_active or !options.@"cursor-only" or background) return null;
+    return self.cursorRemainingNs(options);
+}
+
 /// Nanoseconds until a shader that last ran at `last_run` is due, zero
 /// or less if it's due already. An uncapped shader, or one that hasn't
 /// run, is always due.
@@ -184,9 +216,11 @@ fn tickSlackNs(self: CustomShaderSchedule) i96 {
 }
 
 /// The milliseconds until the animation needs to wake, given the soonest
-/// `dueInNs` of the shaders. Never less than `draw_interval_ms`.
-pub fn wakeMs(self: CustomShaderSchedule, soonest_due_ns: i96) u64 {
-    const ns = soonest_due_ns;
+/// `wakeInNs` of the active shaders, or null if none is active and nothing
+/// animates. Also used for the soonest `activeChangeInNs`. Never less than
+/// `draw_interval_ms`.
+pub fn wakeMs(self: CustomShaderSchedule, soonest_due_ns: ?i96) ?u64 {
+    const ns = soonest_due_ns orelse return null;
     if (ns <= 0) return self.draw_interval_ms;
     const ms: u64 = @intCast(std.math.divCeil(
         i96,
@@ -430,6 +464,63 @@ test "runTime" {
     try testing.expectEqual(at(1_000), s.runTime(options, at(800)));
 }
 
+test "active" {
+    const testing = std.testing;
+    var s = testSchedule(10_000);
+    const cursor_only: Options = .{
+        .@"cursor-only" = true,
+        .@"cursor-duration" = .{ .duration = 500 * std.time.ns_per_ms },
+    };
+
+    try testing.expect(s.active(.{}, false));
+    try testing.expect(!s.active(cursor_only, false));
+    try testing.expect(s.active(cursor_only, true));
+    s.cursor_changed = at(9_600);
+    try testing.expect(s.active(cursor_only, false));
+    s.cursor_changed = at(9_500);
+    try testing.expect(!s.active(cursor_only, false));
+
+    // Each shader has its own duration.
+    try testing.expect(s.active(.{ .@"cursor-only" = true }, false));
+}
+
+test "activeChangeInNs" {
+    const testing = std.testing;
+    var s = testSchedule(10_000);
+    const cursor_only: Options = .{
+        .@"cursor-only" = true,
+        .@"cursor-duration" = .{ .duration = 500 * std.time.ns_per_ms },
+    };
+
+    // Never skipped: never changes.
+    try testing.expectEqual(null, s.activeChangeInNs(.{}, false, true));
+    try testing.expectEqual(null, s.activeChangeInNs(cursor_only, true, true));
+
+    // Skipped, as at the last draw: only a cursor change, which draws
+    // anyway, makes it active again.
+    try testing.expectEqual(null, s.activeChangeInNs(cursor_only, false, false));
+
+    // Active: changes when the duration ends, 300 ms from now.
+    s.cursor_changed = at(9_800);
+    try testing.expectEqual(
+        300 * std.time.ns_per_ms,
+        s.activeChangeInNs(cursor_only, false, true),
+    );
+    // Just before the end it's still active.
+    s.cursor_changed = at(9_501);
+    try testing.expect(s.active(cursor_only, false));
+    try testing.expectEqual(
+        std.time.ns_per_ms,
+        s.activeChangeInNs(cursor_only, false, true),
+    );
+
+    // Changed since the last draw, either way: due now.
+    s.cursor_changed = at(9_500);
+    try testing.expectEqual(0, s.activeChangeInNs(cursor_only, false, true));
+    s.cursor_changed = at(9_800);
+    try testing.expectEqual(0, s.activeChangeInNs(cursor_only, false, false));
+}
+
 test "idle" {
     const testing = std.testing;
     var s = testSchedule(60_000);
@@ -446,6 +537,7 @@ test "idle" {
 test "wakeMs" {
     const testing = std.testing;
     const s = testSchedule(0);
+    try testing.expectEqual(null, s.wakeMs(null));
     try testing.expectEqual(8, s.wakeMs(0));
     try testing.expectEqual(8, s.wakeMs(-5 * std.time.ns_per_ms));
     try testing.expectEqual(8, s.wakeMs(3 * std.time.ns_per_ms));

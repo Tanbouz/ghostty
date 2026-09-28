@@ -309,8 +309,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// format.
         custom_shader_stages_config: usize = 0,
 
-        /// When the cursor last moved or changed, for
-        /// the `cursor-fps` option of `custom-shader`.
+        /// When the cursor last moved or changed, for the `cursor-fps`
+        /// and `cursor-only` options of `custom-shader`.
         custom_shader_cursor_changed: ?std.Io.Timestamp = null,
 
         /// When the cursor left the previous cursor of the custom shader
@@ -553,6 +553,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// for the last shader, which draws to the screen, unless it's
             /// drawn behind the terminal.
             texture: ?Texture,
+
+            /// Whether the shader was active at the last draw, see
+            /// `customShaderActive`. Inactive shaders are skipped, so when
+            /// this changes, the shaders read different inputs and every
+            /// shader runs again.
+            active: bool = true,
 
             pub fn deinit(self: *CustomShaderStage) void {
                 if (self.texture) |texture| texture.deinit();
@@ -1321,7 +1327,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn animationWake(self: *Self) ?AnimationWake {
             self.draw_mutex.lockUncancelable(global.io());
             defer self.draw_mutex.unlock(global.io());
-            return self.animationWakeLocked();
+            const wake = self.animationWakeLocked();
+
+            // A `cursor-only` shader that starts or stops being skipped
+            // needs a draw then, even when nothing animates (unfocused,
+            // idle or with `custom-shader-animation = false`), or the
+            // screen keeps its last output. That draw isn't animation, so
+            // it isn't in `animationWakeLocked`, which draws use to tell
+            // whether an animation is running.
+            const schedule = self.customShaderSchedule();
+            const change_ms = schedule.wakeMs(
+                self.customShaderActiveChangeNs(schedule),
+            ) orelse return wake;
+            if (wake) |w| if (w.delay_ms <= change_ms) return w;
+            return .{ .delay_ms = change_ms, .kind = .draw };
         }
 
         /// The body of `animationWake`. Must be called with `draw_mutex`
@@ -1397,14 +1416,53 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return shaders[indices[i]].options;
         }
 
+        /// False if the custom shader at index `i` is skipped right now
+        /// because of its `cursor-only` option, see
+        /// `CustomShaderSchedule.active`.
+        fn customShaderActive(
+            self: *const Self,
+            schedule: CustomShaderSchedule,
+            i: usize,
+        ) bool {
+            return schedule.active(
+                self.customShaderOptions(i),
+                i < self.customShaderBackgroundLayers(),
+            );
+        }
+
+        /// Nanoseconds until the soonest custom shader starts or stops
+        /// being skipped for `cursor-only` compared to the last draw, zero
+        /// or less if one has, or null if none will by itself. See
+        /// `CustomShaderSchedule.activeChangeInNs`.
+        fn customShaderActiveChangeNs(
+            self: *const Self,
+            schedule: CustomShaderSchedule,
+        ) ?i96 {
+            const stages = self.custom_shader_stages.items;
+            // Before the stages exist, the next draw runs every shader.
+            if (stages.len != self.shaders.post_pipelines.len) return null;
+            const layers = self.customShaderBackgroundLayers();
+            var soonest: ?i96 = null;
+            for (stages, 0..) |stage, i| {
+                const change = schedule.activeChangeInNs(
+                    self.customShaderOptions(i),
+                    i < layers,
+                    stage.active,
+                ) orelse continue;
+                soonest = @min(soonest orelse change, change);
+            }
+            return soonest;
+        }
+
         /// How long until the next custom shader is due, which is when
         /// the animation loop needs to wake. Waking for the next due
         /// shader rather than at the fastest shader's cadence keeps a
         /// slower shader from being rounded down to a multiple of it.
+        /// Null if no shader is active, so nothing animates.
         fn customShaderWakeMs(
             self: *const Self,
             schedule: CustomShaderSchedule,
-        ) u64 {
+        ) ?u64 {
             const stages = self.custom_shader_stages.items;
             // Before the shaders and stages exist, every draw runs
             // everything, so wake at the draw interval.
@@ -1412,13 +1470,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 stages.len != self.shaders.post_pipelines.len)
                 return draw_interval_ms;
 
-            var soonest: i96 = std.math.maxInt(i96);
+            var soonest: ?i96 = null;
             for (stages, 0..) |stage, i| {
+                if (!self.customShaderActive(schedule, i)) continue;
                 const due_in = schedule.wakeInNs(
                     self.customShaderOptions(i),
                     stage.last_run,
                 );
-                soonest = @min(soonest, due_in);
+                soonest = @min(soonest orelse due_in, due_in);
             }
             return schedule.wakeMs(soonest);
         }
@@ -1426,7 +1485,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The index of the first custom shader that must run this frame,
         /// or the shader count if none is due yet. A shader is due when its
         /// `fps` interval has passed since it last ran; every
-        /// shader after it runs too, because its input changed.
+        /// shader after it runs too, because its input changed. A shader
+        /// that isn't active is never due.
         ///
         /// Only draws for custom shader animation are throttled. A draw
         /// can come before any shader is due, from a display link tick
@@ -1445,6 +1505,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.animationWakeLocked() == null) return 0;
             const schedule = self.customShaderSchedule();
             for (stages, 0..) |stage, i| {
+                if (!self.customShaderActive(schedule, i)) continue;
                 if (schedule.due(self.customShaderOptions(i), stage.last_run)) return i;
             }
             return stages.len;
@@ -1751,6 +1812,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (wake.kind != .draw) return true;
             const schedule = self.customShaderSchedule();
             for (0..self.shaders.post_pipelines.len) |i| {
+                if (!self.customShaderActive(schedule, i)) continue;
                 if (schedule.everyRefresh(self.customShaderOptions(i))) return true;
             }
             return false;
@@ -2171,6 +2233,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Update custom shader uniforms that depend on terminal state.
                 self.updateCustomShaderUniformsFromState();
+
+                // Record a cursor change now, so `cursor-fps` and
+                // `cursor-only` take effect before the draw that shows it.
+                if (self.has_custom_shaders) self.updateCustomShaderCursor(false);
             }
 
             // Start the display link now that the rebuilt frame is ready.
@@ -2254,6 +2320,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.size.screen.width != surface_size.width or
                 self.size.screen.height != surface_size.height;
 
+            // A `cursor-only` shader that started or stopped being skipped
+            // since the last draw needs a frame that runs every shader (see
+            // below), even when nothing else would draw.
+            const active_changed = if (self.customShaderActiveChangeNs(
+                self.customShaderSchedule(),
+            )) |ns| ns <= 0 else false;
+
             // Conditions under which we need to draw the frame, otherwise we
             // don't need to since the previous frame should be identical.
             //
@@ -2264,6 +2337,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
                 self.images_rebuilt or
+                active_changed or
                 self.animationWakeLocked() != null or
                 sync;
 
@@ -2281,7 +2355,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.images_rebuilt or
                 self.reinitialize_shaders or
                 sync);
-            var first_stage: usize = if (animation_only)
+            var first_stage: usize = if (animation_only and !active_changed)
                 self.customShaderFirstDue()
             else
                 0;
@@ -2382,6 +2456,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // for the same point in time.
             const schedule = self.customShaderSchedule();
 
+            // A shader skipped for `cursor-only` changes which shader
+            // draws to the screen and which one reads the terminal, and
+            // the cached outputs were drawn for the old order, so when one
+            // starts or stops being skipped, run them all again.
+            for (self.custom_shader_stages.items, 0..) |*stage, i| {
+                const active = self.customShaderActive(schedule, i);
+                if (stage.active != active) first_stage = 0;
+                stage.active = active;
+            }
+
             // Background layers otherwise only run when they're due, which
             // none is while the shaders don't animate.
             const layers_stale = self.custom_shader_layers_stale;
@@ -2423,7 +2507,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // uniforms only depend on its own clock, which only changes
             // after it runs, so they're the same as when it runs.
             if (frame.custom_shader_state) |*state| {
-                for (self.custom_shader_stages.items, 0..) |_, i| {
+                for (self.custom_shader_stages.items, 0..) |stage, i| {
+                    if (!stage.active) continue;
                     const uniforms = try state.uniformBuffer(self.api, i);
                     try uniforms.sync(&.{self.customShaderStageUniforms(i, schedule.now)});
                 }
@@ -2443,6 +2528,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.customShaderBackgroundLayers()
             else
                 0;
+
+            // The first and last active shaders after the background
+            // layers. The first reads the terminal, and the last draws to
+            // the screen. With none, the terminal goes straight to the
+            // screen.
+            const post_count = self.shaders.post_pipelines.len;
+            var first_post: usize = post_count;
+            var last_post: ?usize = null;
+            if (frame.custom_shader_state != null) {
+                for (scene_layers..post_count) |i| {
+                    if (!self.custom_shader_stages.items[i].active) continue;
+                    if (first_post == post_count) first_post = i;
+                    last_post = i;
+                }
+            }
+
             if (scene_layers > 0) {
                 const state = &frame.custom_shader_state.?;
                 const stages = self.custom_shader_stages.items;
@@ -2484,15 +2585,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Skip drawing the terminal when the shader that reads it
             // doesn't run: nothing reads it this frame. The shader that
-            // reads it is the first one after the background layers.
-            // Whenever that shader runs, the terminal is drawn into this
-            // frame's own texture first. If every custom shader is drawn
-            // behind the terminal, the terminal goes straight to the
-            // screen.
-            if (first_stage <= scene_layers) {
+            // reads it is the first active one after the background
+            // layers. Whenever that shader runs, the terminal is drawn into
+            // this frame's own texture first. If no shader after the
+            // background layers is active, the terminal goes straight to
+            // the screen.
+            if (first_stage <= first_post) {
                 var pass = frame_ctx.renderPass(&.{.{
-                    .target = if (frame.custom_shader_state != null and
-                        self.shaders.post_pipelines.len > scene_layers)
+                    .target = if (last_post != null)
                         .{ .texture = frame.custom_shader_state.?.terminal_texture }
                     else
                         .{ .target = frame.target },
@@ -2601,27 +2701,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // If we have custom shaders, then we render the ones that are
-            // due. Each reads the output of the shader before it, cached
-            // from whenever that one last ran, and the first reads the
-            // terminal.
+            // due. Each reads the output of the active shader before it,
+            // cached from whenever that one last ran, and the first reads
+            // the terminal.
             if (frame.custom_shader_state) |*state| {
                 const now = schedule.now;
                 const stages = self.custom_shader_stages.items;
                 const pipelines = self.shaders.post_pipelines;
                 const start = @max(first_stage, scene_layers);
+                // The output of the last active shader before the first
+                // one to run, or the terminal if there is none.
+                var input: Texture = state.terminal_texture;
+                for (stages[scene_layers..start]) |stage| {
+                    if (stage.active) input = stage.texture.?;
+                }
                 for (pipelines[start..], start..) |pipeline, i| {
-                    const input: Texture = if (i == scene_layers)
-                        state.terminal_texture
-                    else
-                        stages[i - 1].texture.?;
+                    if (!stages[i].active) continue;
+                    defer if (stages[i].texture) |texture| {
+                        input = texture;
+                    };
 
                     const uniforms = &state.uniforms.items[i];
 
                     var pass = frame_ctx.renderPass(&.{.{
-                        .target = if (stages[i].texture) |texture|
-                            .{ .texture = texture }
+                        .target = if (i == last_post)
+                            .{ .target = frame.target }
                         else
-                            .{ .target = frame.target },
+                            .{ .texture = stages[i].texture.? },
                         .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
                     }});
                     defer pass.complete();
@@ -3069,46 +3175,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
         }
 
-        /// Update per-frame custom shader uniforms.
-        ///
-        /// This should be called exactly once per frame, inside `drawFrame`.
-        fn updateCustomShaderUniformsForFrame(self: *Self) !void {
-            // We only need to do this if we have custom shaders.
-            if (!self.has_custom_shaders) return;
-
+        /// Record when the cursor in the cells moved or changed, and on a
+        /// draw, update the cursor uniforms. This also runs when the cells
+        /// are rebuilt, so the animation loop knows the cursor changed
+        /// before the draw that shows it, which matters for `cursor-fps`
+        /// and `cursor-only`. Only a draw updates the uniforms: the change
+        /// time must be the time of the first frame that shows the change,
+        /// or cursor effects that fade quickly start partly faded.
+        fn updateCustomShaderCursor(self: *Self, comptime draw: bool) void {
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
-
-            const now: std.Io.Timestamp = .now(global.io(), .awake);
-            defer self.last_frame_time = now;
-            const first_frame_time = self.first_frame_time orelse t: {
-                self.first_frame_time = now;
-                break :t now;
-            };
-            const last_frame_time = self.last_frame_time orelse now;
-
-            const since_ns: f32 = @floatFromInt(first_frame_time.durationTo(now).nanoseconds);
-            uniforms.time = since_ns / std.time.ns_per_s;
-
-            const delta_ns: f32 = @floatFromInt(last_frame_time.durationTo(now).nanoseconds);
-            uniforms.time_delta = delta_ns / std.time.ns_per_s;
-
-            uniforms.frame += 1;
-
             const screen = self.size.screen;
             const padding = self.size.padding;
             const cell = self.size.cell;
-
-            uniforms.resolution = .{
-                @floatFromInt(screen.width),
-                @floatFromInt(screen.height),
-                1,
-            };
-            uniforms.channel_resolution[0] = .{
-                @floatFromInt(screen.width),
-                @floatFromInt(screen.height),
-                1,
-                0,
-            };
 
             if (self.cells.getCursorGlyph()) |cursor| {
                 const cursor_width: f32 = @floatFromInt(cursor.glyph_size[0]);
@@ -3172,10 +3250,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     !std.meta.eql(cursor_color, uniforms.current_cursor_color);
 
                 if (cursor_changed) {
+                    const now: std.Io.Timestamp = .now(global.io(), .awake);
                     self.custom_shader_cursor_changed = now;
                     // Moving the cursor within its row doesn't make the
                     // terminal dirty, but it's activity all the same.
                     self.custom_shader_activity = now;
+                    if (!draw) return;
                     uniforms.changeCursor(
                         &self.custom_shader_cursor_left,
                         now,
@@ -3185,6 +3265,47 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     );
                 }
             }
+        }
+
+        /// Update per-frame custom shader uniforms.
+        ///
+        /// This should be called exactly once per frame, inside `drawFrame`.
+        fn updateCustomShaderUniformsForFrame(self: *Self) !void {
+            // We only need to do this if we have custom shaders.
+            if (!self.has_custom_shaders) return;
+
+            const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
+
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            defer self.last_frame_time = now;
+            const first_frame_time = self.first_frame_time orelse t: {
+                self.first_frame_time = now;
+                break :t now;
+            };
+            const last_frame_time = self.last_frame_time orelse now;
+
+            const since_ns: f32 = @floatFromInt(first_frame_time.durationTo(now).nanoseconds);
+            uniforms.time = since_ns / std.time.ns_per_s;
+
+            const delta_ns: f32 = @floatFromInt(last_frame_time.durationTo(now).nanoseconds);
+            uniforms.time_delta = delta_ns / std.time.ns_per_s;
+
+            uniforms.frame += 1;
+
+            const screen = self.size.screen;
+            uniforms.resolution = .{
+                @floatFromInt(screen.width),
+                @floatFromInt(screen.height),
+                1,
+            };
+            uniforms.channel_resolution[0] = .{
+                @floatFromInt(screen.width),
+                @floatFromInt(screen.height),
+                1,
+                0,
+            };
+
+            self.updateCustomShaderCursor(true);
 
             // Update focus uniforms
             uniforms.focus = @intFromBool(self.focused);

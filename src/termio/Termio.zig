@@ -712,9 +712,6 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
 
 /// Process output from readdata but the lock is already held.
 fn processOutputLocked(self: *Termio, buf: []const u8) void {
-    // Schedule a render. We can call this first because we have the lock.
-    self.terminal_stream.handler.queueRender() catch unreachable;
-
     // Whenever a character is typed, we ensure the cursor is in the
     // non-blink state so it is rendered if visible. If we're under
     // HEAVY read load, we don't want to send a ton of these so we
@@ -751,6 +748,15 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
         }
     } else {
         self.terminal_stream.nextSlice(buf);
+    }
+
+    // Schedule a render, unless synchronized output is still on: the
+    // renderer would skip the frame anyway, and programs that write a
+    // synchronized frame in many small reads would wake it for every
+    // one of them. The read that ends synchronized output, or the
+    // reset timer if it never ends, schedules the render instead.
+    if (!self.terminal.modes.get(.synchronized_output)) {
+        self.terminal_stream.handler.queueRender() catch unreachable;
     }
 
     // If our stream handling caused messages to be sent to the mailbox

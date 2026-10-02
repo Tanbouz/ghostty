@@ -40,6 +40,12 @@ activity: ?Timestamp = null,
 /// `custom-shader-unfocused-fps`, `0` for none.
 unfocused_fps: u8 = 0,
 
+/// Whether the computer is saving power, see `os.savingPower`.
+saving_power: bool = false,
+
+/// `custom-shader-power-saving-fps`, `0` for none.
+power_saving_fps: u8 = 0,
+
 /// `custom-shader-idle`, `0` for never.
 idle_ms: u64 = 0,
 
@@ -77,16 +83,18 @@ pub fn animating(self: CustomShaderSchedule) bool {
 
 /// The frame rate cap of a shader right now: its `cursor-fps` shortly
 /// after the cursor changed, otherwise its `fps`, lowered to
-/// `custom-shader-unfocused-fps` while the terminal isn't focused. `0`
-/// means uncapped.
+/// `custom-shader-unfocused-fps` while the terminal isn't focused and to
+/// `custom-shader-power-saving-fps` while saving power. `0` means uncapped.
 pub fn fps(self: CustomShaderSchedule, options: Options) u8 {
-    const value = value: {
+    var value = value: {
         if (options.@"cursor-fps") |cursor_fps| {
             if (self.cursorActive(options)) break :value cursor_fps;
         }
         break :value options.fps;
     };
-    return if (self.focused) value else capped(value, self.unfocused_fps);
+    if (!self.focused) value = capped(value, self.unfocused_fps);
+    if (self.saving_power) value = capped(value, self.power_saving_fps);
+    return value;
 }
 
 /// A frame rate lowered to `limit`, never raised. `0` is uncapped for
@@ -291,6 +299,24 @@ test "fps" {
     try testing.expectEqual(5, s.fps(uncapped));
     s.unfocused_fps = 0;
     try testing.expectEqual(30, s.fps(plain));
+
+    // Saving power lowers every rate the same way, only while saving.
+    s.focused = true;
+    s.power_saving_fps = 10;
+    try testing.expectEqual(30, s.fps(plain));
+    s.saving_power = true;
+    try testing.expectEqual(10, s.fps(plain));
+    try testing.expectEqual(1, s.fps(cursor));
+    try testing.expectEqual(10, s.fps(uncapped));
+    s.cursor_changed = at(9_500);
+    try testing.expectEqual(10, s.fps(cursor));
+
+    // With both, the lower one applies.
+    s.focused = false;
+    s.unfocused_fps = 5;
+    try testing.expectEqual(5, s.fps(plain));
+    s.unfocused_fps = 20;
+    try testing.expectEqual(10, s.fps(plain));
 }
 
 test "intervalNs" {

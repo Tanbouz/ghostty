@@ -321,6 +321,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Null until the first frame update, which counts as activity.
         custom_shader_activity: ?std.Io.Timestamp = null,
 
+        /// Whether the computer is saving power, for
+        /// `custom-shader-power-saving-fps`, and when that was last checked.
+        /// See `checkSavingPower`.
+        saving_power: bool = false,
+        saving_power_checked: ?std.Io.Timestamp = null,
+
         /// Our shader pipelines.
         shaders: Shaders,
 
@@ -795,6 +801,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             scroll_to_bottom_on_output: bool,
             custom_shader_animation: configpkg.CustomShaderAnimation,
             custom_shader_unfocused_fps: u8,
+            custom_shader_power_saving_fps: u8,
             custom_shader_idle_ms: u64,
 
             pub fn init(
@@ -872,6 +879,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .scroll_to_bottom_on_output = config.@"scroll-to-bottom".output,
                     .custom_shader_animation = config.@"custom-shader-animation",
                     .custom_shader_unfocused_fps = config.@"custom-shader-unfocused-fps",
+                    .custom_shader_power_saving_fps = config.@"custom-shader-power-saving-fps",
                     .custom_shader_idle_ms = if (config.@"custom-shader-idle") |idle|
                         idle.duration / std.time.ns_per_ms
                     else
@@ -1325,6 +1333,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Must be called on the render thread.
         pub fn animationWake(self: *Self) ?AnimationWake {
+            // The cap can make the shaders need the display link, or stop
+            // needing it. Must be before we lock `draw_mutex`.
+            if (self.checkSavingPower()) self.syncDisplayLink(null, null);
+
             self.draw_mutex.lockUncancelable(global.io());
             defer self.draw_mutex.unlock(global.io());
             const wake = self.animationWakeLocked();
@@ -1341,6 +1353,49 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ) orelse return wake;
             if (wake) |w| if (w.delay_ms <= change_ms) return w;
             return .{ .delay_ms = change_ms, .kind = .draw };
+        }
+
+        /// How often to check whether the computer is saving power.
+        const saving_power_check_ms = 2000;
+
+        /// Update `saving_power` if it hasn't been checked for
+        /// `saving_power_check_ms`. Called on every animation wake, so a
+        /// change applies within a few seconds while shaders animate, and
+        /// nothing is checked while they don't. Returns true if it
+        /// changed.
+        ///
+        /// Must be called on the render thread, without `draw_mutex` held:
+        /// asking the system can take milliseconds, which would hold up a
+        /// draw on the main thread.
+        fn checkSavingPower(self: *Self) bool {
+            const enabled = enabled: {
+                self.draw_mutex.lockUncancelable(global.io());
+                defer self.draw_mutex.unlock(global.io());
+                break :enabled self.has_custom_shaders and
+                    self.config.custom_shader_power_saving_fps != 0;
+            };
+
+            const saving = if (enabled) saving: {
+                const now: std.Io.Timestamp = .now(global.io(), .awake);
+                if (self.saving_power_checked) |checked| {
+                    const ms = @divTrunc(checked.durationTo(now).nanoseconds, std.time.ns_per_ms);
+                    if (ms < saving_power_check_ms) return false;
+                }
+                self.saving_power_checked = now;
+                break :saving os.savingPower();
+            } else saving: {
+                // Check right away once it's enabled again.
+                self.saving_power_checked = null;
+                break :saving false;
+            };
+
+            // Only this thread writes it, so reading it needs no lock.
+            if (saving == self.saving_power) return false;
+            log.info("custom-shader-power-saving-fps applies={}", .{saving});
+            self.draw_mutex.lockUncancelable(global.io());
+            defer self.draw_mutex.unlock(global.io());
+            self.saving_power = saving;
+            return true;
         }
 
         /// The body of `animationWake`. Must be called with `draw_mutex`
@@ -1399,6 +1454,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .cursor_changed = self.custom_shader_cursor_changed,
                 .activity = self.custom_shader_activity,
                 .unfocused_fps = self.config.custom_shader_unfocused_fps,
+                .saving_power = self.saving_power,
+                .power_saving_fps = self.config.custom_shader_power_saving_fps,
                 .idle_ms = self.config.custom_shader_idle_ms,
             };
         }

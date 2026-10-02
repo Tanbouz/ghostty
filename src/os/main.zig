@@ -11,6 +11,7 @@ const flatpak = @import("flatpak.zig");
 const homedir = @import("homedir.zig");
 const locale = @import("locale.zig");
 const mouse = @import("mouse.zig");
+const power = @import("power.zig");
 const openpkg = @import("open.zig");
 const pipepkg = @import("pipe.zig");
 const resourcesdir = @import("resourcesdir.zig");
@@ -49,6 +50,7 @@ pub const home = homedir.home;
 pub const expandHome = homedir.expandHome;
 pub const ensureLocale = locale.ensureLocale;
 pub const clickInterval = mouse.clickInterval;
+pub const savingPower = power.savingPower;
 pub const open = openpkg.open;
 pub const OpenType = openpkg.Type;
 pub const pipe = pipepkg.pipe;
@@ -73,5 +75,6 @@ test {
         _ = mach;
         _ = macos;
         _ = CFReleaseThread;
+        _ = power;
     }
 }

@@ -3437,6 +3437,22 @@ keybind: Keybinds = .{},
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader-unfocused-fps": u8 = 0,
 
+/// The maximum frame rate, in frames per second, of every custom shader
+/// while the computer saves power: it runs on battery, Low Power Mode is
+/// on, or it's hot enough that the system is slowing down. It lowers the
+/// `fps` option of each shader (see `custom-shader`) and its `cursor-fps`,
+/// but never raises them, so slow shaders keep their rate:
+///
+///     custom-shader-power-saving-fps = 15
+///
+/// The power state is checked every few seconds while shaders animate.
+/// Only macOS reports it so far; elsewhere this has no effect.
+///
+/// A value of `0` (default) doesn't limit shaders while saving power.
+///
+/// This can be changed at runtime and will affect all open terminals.
+@"custom-shader-power-saving-fps": u8 = 0,
+
 /// Stop animating custom shaders once the terminal has been idle for this
 /// long, to save GPU power and battery on terminals left open but unused.
 /// Any change to the terminal contents or cursor, a resize, or focusing the

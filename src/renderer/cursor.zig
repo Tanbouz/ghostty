@@ -67,6 +67,20 @@ pub fn style(
     return .fromTerminal(state.cursor.visual_style);
 }
 
+/// Returns true if the blink state changes the cursor `style` returns
+/// for these options. If it doesn't, flipping the blink state changes
+/// nothing on screen and doesn't need a redraw.
+pub fn blinks(
+    state: *const terminal.RenderState,
+    opts: StyleOptions,
+) bool {
+    var visible = opts;
+    visible.blink_visible = true;
+    var hidden = opts;
+    hidden.blink_visible = false;
+    return style(state, visible) != style(state, hidden);
+}
+
 test "cursor: default uses configured style" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -155,4 +169,47 @@ test "cursor: always block with preedit" {
     try testing.expect(style(&state, .{ .preedit = true, .focused = true, .blink_visible = false }) == null);
     try testing.expect(style(&state, .{ .preedit = true, .focused = true, .blink_visible = true }) == null);
     try testing.expect(style(&state, .{ .preedit = true, .focused = false, .blink_visible = true }) == null);
+}
+
+test "cursor: blinks only when the blink state is drawn" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 10, .rows = 10 });
+    defer term.deinit(alloc);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+
+    // A visible blinking cursor blinks only while focused and
+    // without preedit.
+    term.modes.set(.cursor_blinking, true);
+    try state.update(alloc, &term);
+    try testing.expect(blinks(&state, .{ .focused = true }));
+    try testing.expect(!blinks(&state, .{ .focused = false }));
+    try testing.expect(!blinks(&state, .{ .focused = true, .preedit = true }));
+
+    // A password input shows the lock, which doesn't blink.
+    term.flags.password_input = true;
+    try state.update(alloc, &term);
+    try testing.expect(!blinks(&state, .{ .focused = true }));
+    term.flags.password_input = false;
+
+    // A hidden cursor doesn't blink.
+    term.modes.set(.cursor_visible, false);
+    try state.update(alloc, &term);
+    try testing.expect(!blinks(&state, .{ .focused = true }));
+    term.modes.set(.cursor_visible, true);
+
+    // A steady cursor doesn't blink.
+    term.modes.set(.cursor_blinking, false);
+    try state.update(alloc, &term);
+    try testing.expect(!blinks(&state, .{ .focused = true }));
+    term.modes.set(.cursor_blinking, true);
+
+    // A cursor outside the viewport doesn't blink.
+    for (0..100) |_| try term.index();
+    term.scrollViewport(.{ .top = {} });
+    try state.update(alloc, &term);
+    try testing.expect(!blinks(&state, .{ .focused = true }));
 }

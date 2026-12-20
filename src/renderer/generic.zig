@@ -179,6 +179,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells for the draw call.
         cells_rebuilt: bool = false,
 
+        /// Whether the cursor blink state changes the cursor drawn by the
+        /// last frame update. The render thread's cursor blink timer only
+        /// wakes us when this is true, since otherwise a blink changes
+        /// nothing on screen. Every change that can make the cursor start
+        /// blinking (terminal, focus, preedit) wakes us itself, and that
+        /// update recomputes this.
+        cursor_blinks: bool = true,
+
         /// Set to true after the Kitty image placements are rebuilt. Like
         /// `cells_rebuilt`, this means the next frame must be drawn. This
         /// matters when the images change but no cell does, for example
@@ -1647,14 +1655,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
 
+                const cursor_opts: renderer.CursorStyleOptions = .{
+                    .preedit = critical.preedit != null,
+                    .focused = self.focused,
+                    .blink_visible = cursor_blink_visible,
+                };
+                self.cursor_blinks = renderer.cursorBlinks(
+                    &self.terminal_state,
+                    cursor_opts,
+                );
+
                 // Build our GPU cells
                 self.rebuildCells(
                     critical.preedit,
-                    renderer.cursorStyle(&self.terminal_state, .{
-                        .preedit = critical.preedit != null,
-                        .focused = self.focused,
-                        .blink_visible = cursor_blink_visible,
-                    }),
+                    renderer.cursorStyle(&self.terminal_state, cursor_opts),
                     &critical.links,
                 ) catch |err| {
                     // This means we weren't able to allocate our buffer

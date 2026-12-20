@@ -673,8 +673,12 @@ fn cursorTimerCallback(
         return .disarm;
     };
 
+    // Only wake up for a redraw if the blink state changes what the
+    // last frame update drew. A steady, hidden or lock cursor looks the
+    // same either way. We still flip the state so a cursor that starts
+    // blinking later keeps the same blink timing as before.
     t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
-    t.wakeup.notify() catch {};
+    if (t.renderer.cursor_blinks) t.wakeup.notify() catch {};
 
     t.cursor_h.run(
         &t.loop,

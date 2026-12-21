@@ -276,6 +276,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
 
+        /// When the cursor left the previous cursor of the custom shader
+        /// uniforms.
+        custom_shader_cursor_left: ?std.Io.Timestamp = null,
+
         /// Our shader pipelines.
         shaders: Shaders,
 
@@ -2525,11 +2529,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     !std.meta.eql(cursor_color, uniforms.current_cursor_color);
 
                 if (cursor_changed) {
-                    uniforms.previous_cursor = uniforms.current_cursor;
-                    uniforms.previous_cursor_color = uniforms.current_cursor_color;
-                    uniforms.current_cursor = new_cursor;
-                    uniforms.current_cursor_color = cursor_color;
-                    uniforms.cursor_change_time = uniforms.time;
+                    uniforms.changeCursor(
+                        &self.custom_shader_cursor_left,
+                        now,
+                        new_cursor,
+                        cursor_color,
+                        .{ @floatFromInt(cell.width), @floatFromInt(cell.height) },
+                    );
                 }
             }
 

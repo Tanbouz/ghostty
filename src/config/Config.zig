@@ -3206,6 +3206,12 @@ keybind: Keybinds = .{},
 ///
 ///  * `vec4 iPreviousCursor` - Info about the previous terminal cursor.
 ///
+///    When the cursor jumps somewhere and leaves again within a tenth of a
+///    second, this is still where it was before the jump. For example, when
+///    you press enter, it isn't the start of the new line, where the cursor
+///    is until your shell has written its prompt. Moves of a few cells along
+///    a row, such as from typing, aren't jumps.
+///
 ///  * `vec4 iCurrentCursorColor` - Color of the terminal cursor.
 ///
 ///  * `vec4 iPreviousCursorColor` - Color of the previous terminal cursor.

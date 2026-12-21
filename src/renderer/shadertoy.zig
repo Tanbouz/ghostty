@@ -39,6 +39,52 @@ pub const Uniforms = extern struct {
     cursor_text: [4]f32 align(16),
     selection_foreground_color: [4]f32 align(16),
     selection_background_color: [4]f32 align(16),
+
+    /// A cursor that moves on within this many nanoseconds only passed through
+    /// where it was. On enter, for example, it's at the start of the new
+    /// line until the shell has written its prompt.
+    const cursor_pass_time = 100 * std.time.ns_per_ms;
+
+    /// A move of up to this many cells along a row isn't a jump: typing fast
+    /// or holding a key can move the cursor by a few cells in one frame.
+    const cursor_step_cells = 4;
+
+    /// Change the cursor to a new rectangle and color. `left` is when the
+    /// cursor left the previous rectangle, null at first, and is updated. It
+    /// isn't in the time of the uniforms because an `f32` of seconds can't
+    /// tell 100 ms apart once the terminal has been open for some weeks.
+    ///
+    /// The previous cursor stays the same if the cursor jumped away from it
+    /// too recently, so that an effect starts from where the cursor last
+    /// rested. This is measured from when it was left, not from the last
+    /// move, so that it can't fall far behind a cursor that keeps moving.
+    /// Smaller steps, such as from typing, always update it. `cell` is the
+    /// width and height of a cell.
+    pub fn changeCursor(
+        self: *Uniforms,
+        left: *?std.Io.Timestamp,
+        now: std.Io.Timestamp,
+        cursor: [4]f32,
+        color: [4]f32,
+        cell: [2]f32,
+    ) void {
+        const moved = !std.meta.eql(cursor, self.current_cursor);
+        const jumped =
+            @abs(self.current_cursor[0] - self.previous_cursor[0]) > cursor_step_cells * cell[0] or
+            @abs(self.current_cursor[1] - self.previous_cursor[1]) > cell[1] / 2;
+        const passing = moved and jumped and
+            if (left.*) |t| t.durationTo(now).nanoseconds < cursor_pass_time else false;
+        if (!passing) {
+            // The first cursor has no previous one, only zeros.
+            const first = std.meta.eql(self.current_cursor, @as([4]f32, @splat(0)));
+            left.* = if (moved and !first) now else null;
+            self.previous_cursor = self.current_cursor;
+            self.previous_cursor_color = self.current_cursor_color;
+        }
+        self.current_cursor = cursor;
+        self.current_cursor_color = color;
+        self.cursor_change_time = self.time;
+    }
 };
 
 /// The target to load shaders for.
@@ -417,6 +463,79 @@ test "custom shader selection uniform layout matches compiled GLSL" {
         }
         try testing.expect(found);
     }
+}
+
+test "changeCursor" {
+    const testing = std.testing;
+
+    const a: [4]f32 = .{ 50, 10, 1, 1 };
+    const line_start: [4]f32 = .{ 0, 20, 1, 1 };
+    const prompt: [4]f32 = .{ 20, 20, 1, 1 };
+    const cell: [2]f32 = .{ 1, 2 };
+    const white: [4]f32 = @splat(1);
+    const red: [4]f32 = .{ 1, 0, 0, 1 };
+
+    var uniforms = std.mem.zeroes(Uniforms);
+    var left: ?std.Io.Timestamp = null;
+
+    // A terminal that has been open for a year, when the time of the uniforms
+    // only advances every 2 seconds.
+    const ms = std.time.ns_per_ms;
+    const start: std.Io.Timestamp = .fromNanoseconds(365 * std.time.ns_per_day);
+    uniforms.time = 365 * std.time.s_per_day;
+    var now = start;
+
+    // The first cursor doesn't count as coming from the zeros before it.
+    uniforms.changeCursor(&left, now, line_start, white, cell);
+    now = start.addDuration(.fromNanoseconds(10 * ms));
+    uniforms.changeCursor(&left, now, a, white, cell);
+    try testing.expectEqual(line_start, uniforms.previous_cursor);
+
+    // A short stop at the start of the line is passed through.
+    now = start.addDuration(.fromNanoseconds(1000 * ms));
+    uniforms.changeCursor(&left, now, line_start, white, cell);
+    try testing.expectEqual(a, uniforms.previous_cursor);
+    now = start.addDuration(.fromNanoseconds(1015 * ms));
+    uniforms.changeCursor(&left, now, prompt, white, cell);
+    try testing.expectEqual(a, uniforms.previous_cursor);
+    try testing.expectEqual(prompt, uniforms.current_cursor);
+    try testing.expectEqual(uniforms.time, uniforms.cursor_change_time);
+
+    // A longer one isn't.
+    now = start.addDuration(.fromNanoseconds(2000 * ms));
+    uniforms.changeCursor(&left, now, line_start, white, cell);
+    try testing.expectEqual(prompt, uniforms.previous_cursor);
+    now = start.addDuration(.fromNanoseconds(2200 * ms));
+    uniforms.changeCursor(&left, now, a, white, cell);
+    try testing.expectEqual(line_start, uniforms.previous_cursor);
+
+    // Typing, or holding a key, isn't jumping: the previous cursor is always
+    // the last one, even if some frames show several cells at once.
+    now = start.addDuration(.fromNanoseconds(2500 * ms));
+    uniforms.changeCursor(&left, now, .{ 60, 10, 1, 1 }, white, cell);
+    for (0..20) |i| {
+        const x: f32 = @floatFromInt(i);
+        const before = uniforms.current_cursor;
+        now = start.addDuration(.fromNanoseconds((2700 + i * 10) * ms));
+        uniforms.changeCursor(&left, now, .{ before[0] + 1 + @mod(x, 3), 10, 1, 1 }, white, cell);
+        try testing.expectEqual(before, uniforms.previous_cursor);
+    }
+
+    // A cursor that keeps jumping doesn't leave the previous one far behind.
+    for (0..20) |i| {
+        const x: f32 = @floatFromInt(i);
+        now = start.addDuration(.fromNanoseconds((3000 + i * 30) * ms));
+        uniforms.changeCursor(&left, now, .{ 100 + x * 10, 10, 1, 1 }, white, cell);
+    }
+
+    try testing.expect(uniforms.previous_cursor[0] >= 240);
+
+    // A new color in the same place isn't a move.
+    const current = uniforms.current_cursor;
+    uniforms.changeCursor(&left, now, current, red, cell);
+    try testing.expectEqual(current, uniforms.previous_cursor);
+    try testing.expectEqual(white, uniforms.previous_cursor_color);
+    try testing.expectEqual(red, uniforms.current_cursor_color);
 }
 
 test "spirv" {

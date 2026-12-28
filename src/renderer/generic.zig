@@ -2351,6 +2351,27 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.bg_image_buffer_modified +%= 1;
         }
 
+        /// Resolve cursor and cursor text colors the same way for the
+        /// terminal and for custom shaders.
+        fn cursorColor(self: *const Self, value: configpkg.Config.TerminalColor) terminal.color.RGB {
+            if (value.toTerminalRGB()) |rgb| return rgb;
+
+            const state = &self.terminal_state;
+            const style: terminal.Style = style: {
+                const vp = state.cursor.viewport orelse break :style .{};
+                const cell = state.row_data.items(.cells)[vp.y].get(vp.x);
+                break :style if (cell.raw.hasStyling()) cell.style else .{};
+            };
+            // Reverse video exchanges the cell's foreground and background.
+            const foreground = (value == .@"cell-foreground") != style.flags.inverse;
+            if (foreground) return style.fg(.{
+                .default = state.colors.foreground,
+                .palette = &state.colors.palette,
+                .bold = self.config.bold_color,
+            });
+            return style.bg(&state.cursor.cell, &state.colors.palette) orelse state.colors.background;
+        }
+
         /// Update custom shader uniforms that depend on terminal state.
         ///
         /// This should be called in `updateFrame` when terminal state changes.
@@ -2358,81 +2379,39 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // We only need to do this if we have custom shaders.
             if (!self.has_custom_shaders) return;
 
-            // Only update when terminal state is dirty.
-            if (self.terminal_state.dirty == .false) return;
+            // The cursor can move between differently colored cells without
+            // making the terminal dirty.
+            const cursor_text: [4]f32 = if (self.config.cursor_text) |text|
+                shaderColor(self.cursorColor(text))
+            else
+                @splat(0);
+            if (self.terminal_state.dirty == .false) {
+                self.custom_shader_uniforms.cursor_text = cursor_text;
+                return;
+            }
 
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
             const colors: *const terminal.RenderState.Colors = &self.terminal_state.colors;
 
             // 256-color palette
             for (colors.palette, 0..) |color, i| {
-                uniforms.palette[i] = .{
-                    @as(f32, @floatFromInt(color.r)) / 255.0,
-                    @as(f32, @floatFromInt(color.g)) / 255.0,
-                    @as(f32, @floatFromInt(color.b)) / 255.0,
-                    1.0,
-                };
+                uniforms.palette[i] = shaderColor(color);
             }
+            uniforms.background_color = shaderColor(colors.background);
+            uniforms.foreground_color = shaderColor(colors.foreground);
+            if (colors.cursor) |color| uniforms.cursor_color = shaderColor(color);
+            uniforms.cursor_text = cursor_text;
 
-            // Background color
-            uniforms.background_color = .{
-                @as(f32, @floatFromInt(colors.background.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.b)) / 255.0,
-                1.0,
-            };
-
-            // Foreground color
-            uniforms.foreground_color = .{
-                @as(f32, @floatFromInt(colors.foreground.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.b)) / 255.0,
-                1.0,
-            };
-
-            // Cursor color
-            if (colors.cursor) |cursor_color| {
-                uniforms.cursor_color = .{
-                    @as(f32, @floatFromInt(cursor_color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // NOTE: the following could be optimized to follow a change in
-            // config for a slight optimization however this is only 12 bytes
-            // each being updated and likely isn't a cause for concern
-
-            // Cursor text color
-            if (self.config.cursor_text) |cursor_text| {
-                uniforms.cursor_text = .{
-                    @as(f32, @floatFromInt(cursor_text.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Selection background color
-            if (self.config.selection_background) |selection_bg| {
-                uniforms.selection_background_color = .{
-                    @as(f32, @floatFromInt(selection_bg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Selection foreground color
-            if (self.config.selection_foreground) |selection_fg| {
-                uniforms.selection_foreground_color = .{
-                    @as(f32, @floatFromInt(selection_fg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.b)) / 255.0,
-                    1.0,
-                };
-            }
+            // A selection can span many differently styled cells. Its
+            // shader uniforms describe a cell with the terminal defaults.
+            uniforms.selection_background_color = selectionColor(
+                self.config.selection_background,
+                colors,
+            );
+            uniforms.selection_foreground_color = selectionColor(
+                self.config.selection_foreground,
+                colors,
+            );
 
             // Cursor visibility
             uniforms.cursor_visible = @intFromBool(self.terminal_state.cursor.visible);
@@ -2780,18 +2759,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     std.math.maxInt(u16),
                 };
 
-                // If the cursor isn't visible on the viewport, don't show
-                // a cursor. Otherwise, get our cursor cell, because we may
-                // need it for styling.
+                // Only draw a cursor within the viewport.
                 const cursor_vp = state.cursor.viewport orelse break :cursor;
-                const cursor_style: terminal.Style = cursor_style: {
-                    const cells = state.row_data.items(.cells);
-                    const cell = cells[cursor_vp.y].get(cursor_vp.x);
-                    break :cursor_style if (cell.raw.hasStyling())
-                        cell.style
-                    else
-                        .{};
-                };
 
                 // If we have preedit text, we don't setup a cursor
                 if (preedit != null) break :cursor;
@@ -2806,35 +2775,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     if (state.colors.cursor) |v| break :cursor_color v;
 
                     // Use our configured color if specified
-                    if (self.config.cursor_color) |v| switch (v) {
-                        .color => |color| break :cursor_color color.toTerminalRGB(),
-
-                        inline .@"cell-foreground",
-                        .@"cell-background",
-                        => |_, tag| {
-                            const fg_style = cursor_style.fg(.{
-                                .default = state.colors.foreground,
-                                .palette = &state.colors.palette,
-                                .bold = self.config.bold_color,
-                            });
-                            const bg_style = cursor_style.bg(
-                                &state.cursor.cell,
-                                &state.colors.palette,
-                            ) orelse state.colors.background;
-
-                            break :cursor_color switch (tag) {
-                                .color => unreachable,
-                                .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                    bg_style
-                                else
-                                    fg_style,
-                                .@"cell-background" => if (cursor_style.flags.inverse)
-                                    fg_style
-                                else
-                                    bg_style,
-                            };
-                        },
-                    };
+                    if (self.config.cursor_color) |v| break :cursor_color self.cursorColor(v);
 
                     break :cursor_color state.colors.foreground;
                 };
@@ -2865,37 +2806,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .wide, .spacer_tail => true,
                     };
 
-                    const uniform_color = if (self.config.cursor_text) |txt| blk: {
-                        // If cursor-text is set, then compute the correct color.
-                        // Otherwise, use the background color.
-                        if (txt == .color) {
-                            // Use the color set by cursor-text, if any.
-                            break :blk txt.color.toTerminalRGB();
-                        }
-
-                        const fg_style = cursor_style.fg(.{
-                            .default = state.colors.foreground,
-                            .palette = &state.colors.palette,
-                            .bold = self.config.bold_color,
-                        });
-                        const bg_style = cursor_style.bg(
-                            &state.cursor.cell,
-                            &state.colors.palette,
-                        ) orelse state.colors.background;
-
-                        break :blk switch (txt) {
-                            // If the cell is reversed, use the opposite cell color instead.
-                            .@"cell-foreground" => if (cursor_style.flags.inverse)
-                                bg_style
-                            else
-                                fg_style,
-                            .@"cell-background" => if (cursor_style.flags.inverse)
-                                fg_style
-                            else
-                                bg_style,
-                            else => unreachable,
-                        };
-                    } else state.colors.background;
+                    const uniform_color = if (self.config.cursor_text) |txt|
+                        self.cursorColor(txt)
+                    else
+                        state.colors.background;
 
                     self.uniforms.cursor_color = .{
                         uniform_color.r,
@@ -3704,4 +3618,66 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+fn shaderColor(rgb: terminal.color.RGB) [4]f32 {
+    return .{
+        @as(f32, @floatFromInt(rgb.r)) / 255.0,
+        @as(f32, @floatFromInt(rgb.g)) / 255.0,
+        @as(f32, @floatFromInt(rgb.b)) / 255.0,
+        1.0,
+    };
+}
+
+fn selectionColor(
+    value: ?configpkg.Config.TerminalColor,
+    colors: *const terminal.RenderState.Colors,
+) [4]f32 {
+    return shaderColor(switch (value orelse return @splat(0)) {
+        .color => |color| color.toTerminalRGB(),
+        .@"cell-foreground" => colors.foreground,
+        .@"cell-background" => colors.background,
+    });
+}
+
+test "custom shader cell-relative colors" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{ .cols = 4, .rows = 1 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    // Two cells with the same red text on blue, the second in reverse video.
+    stream.nextSlice("\x1b[38;2;255;0;0;48;2;0;0;255mA\x1b[7mB\x1b[0m\r");
+    var r: renderer.Renderer = undefined;
+    r.terminal_state = .empty;
+    defer r.terminal_state.deinit(alloc);
+    try r.terminal_state.update(alloc, &t);
+    r.config.bold_color = null;
+    r.config.cursor_text = .@"cell-foreground";
+    r.config.selection_foreground = .@"cell-background";
+    r.config.selection_background = .@"cell-foreground";
+    r.has_custom_shaders = true;
+    r.custom_shader_uniforms = std.mem.zeroes(shadertoy.Uniforms);
+    r.updateCustomShaderUniformsFromState();
+    const uniforms = &r.custom_shader_uniforms;
+    const red: [4]f32 = .{ 1, 0, 0, 1 };
+    const blue: [4]f32 = .{ 0, 0, 1, 1 };
+    try testing.expectEqual(red, uniforms.cursor_text);
+    try testing.expectEqual(uniforms.background_color, uniforms.selection_foreground_color);
+    try testing.expectEqual(uniforms.foreground_color, uniforms.selection_background_color);
+
+    // Moving within a row can leave the terminal clean.
+    t.setCursorPos(1, 2);
+    r.terminal_state.dirty = .false;
+    try r.terminal_state.update(alloc, &t);
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(blue, uniforms.cursor_text);
+    r.config.cursor_text = .@"cell-background";
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(red, uniforms.cursor_text);
+    r.config.cursor_text = .{ .color = .{ .r = 0, .g = 255, .b = 0 } };
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual([4]f32{ 0, 1, 0, 1 }, uniforms.cursor_text);
 }

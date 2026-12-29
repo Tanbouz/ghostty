@@ -1,230 +1,201 @@
-<!-- LOGO -->
-<h1>
-<p align="center">
-  <img src="https://github.com/user-attachments/assets/fe853809-ba8b-400b-83ab-a9a0da25be8a" alt="Logo" width="128">
-  <br>Ghostty
-</h1>
-  <p align="center">
-    Fast, native, feature-rich terminal emulator pushing modern features.
-    <br />
-    A native GUI or embeddable library via <code>libghostty</code>.
-    <br />
-    <a href="#about">About</a>
-    ·
-    <a href="https://ghostty.org/download">Download</a>
-    ·
-    <a href="https://ghostty.org/docs">Documentation</a>
-    ·
-    <a href="CONTRIBUTING.md">Contributing</a>
-    ·
-    <a href="HACKING.md">Developing</a>
-  </p>
-</p>
+# Ghostty with cheaper custom shaders, simply by limiting their fps
 
-## About
+A personal experiment: an unofficial fork of
+[Ghostty](https://github.com/ghostty-org/ghostty) that makes custom shaders cheap
+enough to leave on all day, even on battery. It isn't affiliated with or endorsed
+by the Ghostty project. If you don't use custom shaders, use
+[the original](https://ghostty.org).
 
-Ghostty is a terminal emulator that differentiates itself by being
-fast, feature-rich, and native. While there are many excellent terminal
-emulators available, they all force you to choose between speed,
-features, or native UIs. Ghostty provides all three.
+**Everything this fork adds was written by AI agents, and its owner hasn't
+read the code.** See the [AI disclaimer](#ai-disclaimer).
 
-**`libghostty`** is a cross-platform, zero-dependency C and Zig library
-for building terminal emulators or utilizing terminal functionality
-(such as style parsing). Anyone can use `libghostty` to build a terminal
-emulator or embed a terminal into their own applications. See
-[Ghostling](https://github.com/ghostty-org/ghostling) for a minimal complete project
-example or the [`examples` directory](https://github.com/ghostty-org/ghostty/tree/main/example)
-for smaller examples of using `libghostty` in C and Zig.
+## What it saves
 
-For more details, see [About Ghostty](https://ghostty.org/docs/about).
+In the focused window, Ghostty runs every custom shader on every refresh of the
+display, even when nothing on screen changes. This fork can run each shader less
+often, or not at all while it isn't needed.
 
-## Download
+Measured with shaders from
+[hackrdotsh/ghostty-shaders](https://github.com/hackrdotsh/ghostty-shaders/tree/6b3e4d1c88e62989e5fa626a9fa59b4a8664ce6f)
+in one window of 160 × 45 characters, on an M1 Max with a 4K display at 144 Hz,
+December 2026. GPU power, and CPU use as a share of one core:
 
-See the [download page](https://ghostty.org/download) on the Ghostty website.
+| Shader | Setting in this fork | Ghostty 1.4.0 | This fork |
+| --- | --- | --- | --- |
+| `starfield`, always moving | 60 fps | 6646 mW, 16% | 2653 mW, 8% |
+| | 30 fps | 6646 mW, 16% | 1343 mW, 5% |
+| | Stops when idle | 6646 mW, 16% | 2 mW, 0.1% |
+| `bloom`, a still effect | 1 fps, and when the text changes | 3516 mW, 18% | 28 mW, 0.7% |
+| `cursor_blaze`, cursor still | Only when the cursor moves | 1525 mW, 18% | 2 mW, 0.1% |
+| `cursor_blaze`, jumping every 2 s | The same, at 60 fps | 1553 mW, 18% | 197 mW, 3% |
+| `bloom` and `cursor_blaze`, idle | Both | 3630 mW, 18% | 30 mW, 0.6% |
 
-## Documentation
+The saving comes mostly from drawing fewer frames, so it's smaller on a 60 Hz
+display, and a moving shader looks less smooth at a lower rate. For a still effect
+used alone, `custom-shader-animation = false` in official Ghostty should save
+nearly as much, but it also freezes cursor trails and animated shaders.
 
-See the [documentation](https://ghostty.org/docs) on the Ghostty website.
+Without the options, the fork draws 144 frames a second and uses about the same
+GPU power as Ghostty. See
+[all results](test/shader-perf/RESULTS.md) and
+[how they were measured](BENCHMARK.md).
 
-## Contributing and Developing
+## Options
 
-If you have any ideas, issues, etc. regarding Ghostty, or would like to
-contribute to Ghostty through pull requests, please check out our
-["Contributing to Ghostty"](CONTRIBUTING.md) document. Those who would like
-to get involved with Ghostty's development as well should also read the
-["Developing Ghostty"](HACKING.md) document for more technical details.
+| Option | What it does |
+| --- | --- |
+| `fps` | Limits the frame rate of one shader |
+| `background` | Draws a shader behind the text, like an animated wallpaper |
+| `downscale` | Draws a background shader smaller and enlarges it, which is cheaper but blocky. The text stays sharp |
+| `cursor-only` | Runs a shader only for a moment after the cursor moves, such as for a trail |
+| `cursor-fps` | Gives a shader a different frame rate for that moment |
+| `custom-shader-idle` | Stops all shaders after a time without activity, until you type or something changes |
+| `custom-shader-unfocused-fps` | Limits the frame rate of every shader in unfocused terminals |
+| `custom-shader-power-saving-fps` | Limits the frame rate of every shader on battery, in Low Power Mode or while the computer is hot (macOS) |
 
-## Roadmap and Status
+For example:
 
-Ghostty is stable and in use by millions of people and machines daily.
+    custom-shader = path:waves.glsl,background:true,downscale:3,fps:15
+    custom-shader = path:cursor.glsl,cursor-fps:60,cursor-only:true
+    custom-shader-idle = 30s
 
-The high-level ambitious plan for the project, in order:
+All are off by default. The full documentation is under `custom-shader` in
+`ghostty +show-config --default --docs`.
 
-|  #  | Step                                                    | Status |
-| :-: | ------------------------------------------------------- | :----: |
-|  1  | Standards-compliant terminal emulation                  |   ✅   |
-|  2  | Competitive performance                                 |   ✅   |
-|  3  | Rich windowing features -- multi-window, tabbing, panes |   ✅   |
-|  4  | Native Platform Experiences                             |   ✅   |
-|  5  | Cross-platform `libghostty` for Embeddable Terminals    |   ✅   |
-|  6  | Ghostty-only Terminal Control Sequences                 |   ❌   |
+A few fixes are always on. The one you may notice is that when you press enter, a
+cursor trail now starts where the cursor was. In official Ghostty, it can start at the beginning of
+the new line instead.
 
-Additional details for each step in the big roadmap below:
+## Building (macOS)
 
-#### Standards-Compliant Terminal Emulation
+There are no prebuilt downloads. You need Xcode and the Zig version in
+`build.zig.zon`:
 
-Ghostty implements all of the regularly used control sequences and
-can run every mainstream terminal program without issue. For legacy sequences,
-we've done a [comprehensive xterm audit](https://github.com/ghostty-org/ghostty/issues/632)
-comparing Ghostty's behavior to xterm and building a set of conformance
-test cases.
+    xcodebuild -downloadComponent MetalToolchain
+    zig build -Doptimize=ReleaseFast
 
-In addition to legacy sequences (what you'd call real "terminal" emulation),
-Ghostty also supports more modern sequences than almost any other terminal
-emulator. These features include things like the Kitty graphics protocol,
-Kitty image protocol, clipboard sequences, synchronized rendering,
-light/dark mode notifications, and many, many more.
+This creates `zig-out/Ghostty.app`. It has the same name as the official app and
+uses the same settings. Copying it to `/Applications` replaces the official app, so
+keep a copy of that first. Set `auto-update = off`, or an official release can
+replace the fork.
 
-We believe Ghostty is one of the most compliant and feature-rich terminal
-emulators available.
+## AI disclaimer
 
-Terminal behavior is partially a de jure standard
-(i.e. [ECMA-48](https://ecma-international.org/publications-and-standards/standards/ecma-48/))
-but mostly a de facto standard as defined by popular terminal emulators
-worldwide. Ghostty takes the approach that our behavior is defined by
-(1) standards, if available, (2) xterm, if the feature exists, (3)
-other popular terminals, in that order. This defines what the Ghostty project
-views as a "standard."
+AI agents wrote everything this fork adds: code, comments, commit messages and
+notes. They also ran the measurements. Nearly all of it is by Claude, with a few
+fixes by Codex. The owner chose the features and rules and uses the
+build daily on a Mac, but hasn't read the code, and no other person has either
+(unless you just did?).
 
-#### Competitive Performance
+It passes its unit tests, but was only measured on one Mac. On Linux, an earlier
+version was tried briefly on one PC. Use it at your own risk, and don't report
+its bugs to Ghostty.
 
-Ghostty is generally in the same performance category as the other highest
-performing terminal emulators.
+## License
 
-"The same performance category" means that Ghostty is much faster than
-traditional or "slow" terminals and is within an unnoticeable margin of the
-well-known "fast" terminals. For example, Ghostty and Alacritty are usually within
-a few percentage points of each other on various benchmarks, but are both
-something like 100x faster than Terminal.app and iTerm. However, Ghostty
-is much more feature rich than Alacritty and has a much more native app
-experience.
+MIT, the same as Ghostty, see [LICENSE](LICENSE). The name Ghostty belongs to the
+Ghostty project.
 
-This performance is achieved through high-level architectural decisions and
-low-level optimizations. At a high-level, Ghostty has a multi-threaded
-architecture with a dedicated read thread, write thread, and render thread
-per terminal. Our renderer uses OpenGL on Linux and Metal on macOS.
-Our read thread has a heavily optimized terminal parser that leverages
-CPU-specific SIMD instructions. Etc.
+## What the fork changes
 
-#### Rich Windowing Features
+Each commit is one feature or fix, oldest first. "Code / tests" is roughly how many
+lines of each it adds, not counting comments and documentation. The numbers under
+"Benefit" were measured on an M1 Max with a 144 Hz display. "Option" is the setting
+that turns a change on. All of them are off by default.
 
-The Mac and Linux (build with GTK) apps support multi-window, tabbing, and
-splits with additional features such as tab renaming, coloring, etc. These
-features allow for a higher degree of organization and customization than
-single-window terminals.
+| # | Commit | Code / tests | Option | In plain words | Benefit |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `metal: call objc accessors directly on per-frame paths` | ~30 / 0 | Always on | Ghostty looked up the graphics system's phone number in the phone book before every call, on every frame. Now it knows the number by heart. | Should save a little CPU on every frame. Not measured on its own |
+| 2 | `opengl: size the viewport to the render target texture` | ~20 / 0 | Always on | Tells the painter how big the canvas is, so a small picture doesn't come out cropped. Linux only. We tried it on one Linux PC and the whole picture showed up, so fingers uncrossed. | No saving by itself. Lets `downscale` work on Linux |
+| 3 | `termio: don't wake the renderer during synchronized output` | 3 / 0 | Always on | Some programs say "wait, I'm still drawing". Ghostty peeked anyway, thousands of times a second, like a kid asking "are we there yet?". Now it waits until they're done. | 24% less CPU in `+boo` without shaders. Should help other programs that draw this way |
+| 4 | `renderer: don't redraw for a cursor blink that changes nothing` | ~20 / ~40 | Always on | A cursor that doesn't blink was still being repainted every 0.6 seconds, in case it had blinked. It hadn't. Now Ghostty takes its word for it. | An idle window stops redrawing, even without shaders. Only if the cursor is set not to blink |
+| 5 | `renderer: resolve cell-relative colors for custom shaders` | ~60 / ~40 | Always on | You can tell Ghostty "make the cursor's text the same color as the letter under it". Shaders that asked for that color got gibberish, or a crash. Now they get the color. | Fixes a crash and wrong colors |
+| 6 | `renderer: ignore brief stops in a custom shader's previous cursor` | ~30 / ~50 | Always on | When you press enter, the cursor pops by the start of the line for an instant. Trails used to start there. Now they start where you actually were. | Trails start in the right place after you press enter |
+| 7 | `renderer: cache each custom shader's output in its own texture` | ~70 / 0 | Always on | Ghostty used to throw away each shader's picture as soon as the next one was drawn. Now it keeps them, like a kid's drawings on the fridge, so a slow shader's last picture can be shown again instead of redrawn. The next change needs this. | No saving by itself. `fps` needs it |
+| 8 | `renderer: add per-shader custom-shader options, starting with fps` | ~410 / ~180 | `fps` | Ghostty redraws every shader each time the screen refreshes, which can be 144 times a second. Now you can set a lower number for each one. If a shader shows clouds drifting slowly by, 30 times a second is plenty. Nobody was watching that closely. | `starfield` at 30 fps uses 80% less GPU power |
+| 9 | `renderer: pace capped shader animation with the animation timer` | ~80 / ~70 | Automatic when a frame rate is limited | Instead of asking "is it time yet?" on every screen refresh, Ghostty sets an alarm and naps until the next picture is due. Naps are efficient. | About 20% less CPU with three shaders at 30 fps |
+| 10 | `renderer: add cursor-fps option for custom shaders` | ~40 / ~50 | `cursor-fps`, `cursor-duration` | A cursor effect sprints right after the cursor moves, and strolls the rest of the time. | Smooth trails, slow the rest of the time. Limiting `cursor_blaze` to 60 fps halved its GPU power while the cursor jumps |
+| 11 | `renderer: add custom-shader-idle` | ~40 / ~60 | `custom-shader-idle` | If nothing happens for a while, the animation falls asleep, like the rest of us in a long meeting. It wakes up when you type or come back. | Idle `starfield` drops from 6.6 W to almost nothing |
+| 12 | `renderer: add background and downscale options for custom shaders` | ~150 / ~50 | `background`, `downscale` | Hangs a shader behind your text like a poster, so typing doesn't mean repainting it. If you like, it can be painted small and blown up, which is far less work. It comes out blocky, but we call that a style. The text stays sharp. | `downscale:2` cuts a background's GPU power by about half. `background` alone saves 16% while text is printing, and nothing when idle |
+| 13 | `renderer: add custom-shader-unfocused-fps` | ~20 / ~10 | `custom-shader-unfocused-fps` | Windows you aren't using move in slow motion. You weren't looking anyway. | Unfocused `starfield` at 5 fps uses 97% less GPU power than at full speed. Only matters with `custom-shader-animation = always`, since unfocused windows stop by default |
+| 14 | `renderer: add cursor-only option for custom shaders` | ~130 / ~60 | `cursor-only` | A cursor trail is only drawn while there is a trail to see. The rest of the time it's off the clock and costs nothing. | A trail costs almost nothing until the cursor moves |
+| 15 | `renderer: add custom-shader-power-saving-fps` | ~70 / ~20 | `custom-shader-power-saving-fps` | On battery, in Low Power Mode, or when the laptop is hot, every shader slows down. Pretty clouds aren't worth a dead laptop. | Should make the battery last longer. Not measured on battery yet, and macOS only |
+| 16 | `renderer: add GHOSTTY_RENDERER_STATS frame statistics` | ~150 / ~30 | `GHOSTTY_RENDERER_STATS` (environment variable) | A speedometer: Ghostty can report how many pictures it draws and how hard the graphics chip works. A fitness tracker, minus the guilt. (A measuring aid.) | Shows what a shader really costs |
+| 17 | `test: add shader-perf measuring script` | ~300 / 0 | Not in the app | A stopwatch that runs different setups in turn and compares their cost. It needs you to keep your hands off the Mac, which is the hard part. (A measuring aid.) | Fair comparisons between setups and versions |
+| 18 | `test: add feature benchmark for the fork's shaders` | ~390 / 0 | Not in the app | A test drive that checks the shader features still work, with a square that crosses a grid eight steps a second. It's as thrilling as it sounds. (A measuring aid, needs 16 and 17.) | Shows quickly if an update broke a feature |
+| 19 | `test: record benchmark results` | docs only | Not in the app | The scores from the last test drive, up on the fridge next to the shader pictures. (Needs 18.) | Numbers you can check |
+| 20 | `fork: replace the README` | docs only | Not in the app | A new sign on the front door, so visitors know whose house this is. You're reading it. The old sign is kept safe upstream. (Always last, so it's the first to go.) | Nobody mistakes this for official Ghostty |
 
-#### Native Platform Experiences
+## Maintaining this fork
 
-Ghostty is a cross-platform terminal emulator but we don't aim for a
-least-common-denominator experience. There is a large, shared core written
-in Zig but we do a lot of platform-native things:
+<details>
+<summary>Notes for whoever keeps the fork current, mostly the AI agent</summary>
 
-- The macOS app is a true SwiftUI-based application with all the things you
-  would expect such as real windowing, menu bars, a settings GUI, etc.
-- macOS uses a true Metal renderer with CoreText for font discovery.
-- macOS supports AppleScript, Apple Shortcuts (AppIntents), etc.
-- The Linux app is built with GTK.
-- The Linux app integrates deeply with systemd if available for things
-  like always-on, new windows in a single instance, cgroup isolation, etc.
+### Layout
 
-Our goal with Ghostty is for users of whatever platform they run Ghostty
-on to think that Ghostty was built for their platform first and maybe even
-exclusively. We want Ghostty to feel like a native app on every platform,
-for the best definition of "native" on each platform.
+- `origin` is upstream, `ghostty-org/ghostty`. `fork` is `Tanbouz/ghostty`: its
+  `main` mirrors upstream, and `custom-shader-perf` holds the fork.
+- Most of the code is in `src/renderer/generic.zig` (shared by Metal and OpenGL)
+  and `src/config/Config.zig`. When each shader runs is decided in
+  `src/renderer/CustomShaderSchedule.zig`, which works on plain values and has
+  its own tests.
+- To type-check OpenGL on macOS, run
+  `zig build -Drenderer=opengl -Demit-macos-app=false`. Only the upstream error
+  in `pkg/opengl/egl.zig` is expected.
 
-#### Cross-platform `libghostty` for Embeddable Terminals
+### Commit rules
 
-In addition to being a standalone terminal emulator, Ghostty is a
-C-compatible library for embedding a fast, feature-rich terminal emulator
-in any 3rd party project. This library is called `libghostty`.
+The branch is kept as if it were written right the first time:
 
-Due to the scope of this project, we're breaking libghostty down into
-separate libraries, starting with `libghostty-vt`. The goal of
-this project is to focus on parsing terminal sequences and maintaining
-terminal state. This is covered in more detail in this
-[blog post](https://mitchellh.com/writing/libghostty-is-coming).
+1. One change per commit, with an upstream-style `area: description` subject.
+   New config options have no `Available since:`, since no upstream release has
+   them.
+2. Every commit stands alone: it's formatted, builds, passes the tests below, and
+   its comments and docs match its code.
+3. A later commit never redoes, moves or fixes an earlier fork commit's code. Fold
+   the fix into the commit that introduced it. The branch is rewritten often, so
+   don't base work on it without expecting to rebase.
+4. Order: fixes to upstream code, shared infrastructure, features in dependency
+   order, measuring aids, and last this README. Drop the README commit first if
+   anything here ever goes to upstream.
+5. No feature depends on the measuring aids. Each documents itself in
+   BENCHMARK.md and has a row in the table above. Drop them from the newest down.
+6. Messages explain why, not only what changed. A performance change quotes a
+   measurement when one exists; full results go in RESULTS.md.
+7. Scheduling rules go in `CustomShaderSchedule.zig`, in the commit of the feature
+   they're for, with tests.
 
-`libghostty-vt` is already available and usable today for Zig and C and
-is compatible for macOS, Linux, Windows, and WebAssembly. The functionality
-is extremely stable (since its been proven in Ghostty GUI for a long time),
-but the API signatures are still in flux.
+### Updating from upstream
 
-`libghostty` is already heavily in use. See [`examples`](https://github.com/ghostty-org/ghostty/tree/main/example)
-for small examples of using `libghostty` in C and Zig or the
-[Ghostling](https://github.com/ghostty-org/ghostling) project for a
-complete example. See [awesome-libghostty](https://github.com/Uzaaft/awesome-libghostty)
-for a list of projects and resources related to `libghostty`.
+See what upstream changed in the files the fork changes:
 
-`libghostty-vt` is released on its own, separately from Ghostty, with
-`vt-X.Y.Z` tags. To build or package it, see
-[`PACKAGING-LIBGHOSTTY.md`](PACKAGING-LIBGHOSTTY.md). To use it from a
-CMake project, see [`dist/cmake/README.md`](dist/cmake/README.md). We're
-still working on a better docs experience, but our
-[Doxygen website](https://lib.ghostty.org/vt/) is a good resource
-for the C API.
+    git fetch origin
+    git diff main origin/main -- $(git diff --name-only main custom-shader-perf)
 
-#### Ghostty-only Terminal Control Sequences
+Drop a fork commit that upstream made redundant, and adapt the others to
+upstream's new code. Then update and rebase:
 
-We want and believe that terminal applications can and should be able
-to do so much more. We've worked hard to support a wide variety of modern
-sequences created by other terminal emulators towards this end, but we also
-want to fill the gaps by creating our own sequences.
+    git switch main && git merge --ff-only origin/main
+    git push fork main
+    git branch -f backup/custom-shader-perf-pre-rebase custom-shader-perf
+    git switch custom-shader-perf && git rebase main
 
-We've been hesitant to do this up until now because we don't want to create
-more fragmentation in the terminal ecosystem by creating sequences that only
-work in Ghostty. But, we do want to balance that with the desire to push the
-terminal forward with stagnant standards and the slow pace of change in the
-terminal ecosystem.
+Resolve each conflict in the commit that introduced the code, and keep this
+README over upstream's. Compare the commits before and after with
+`git range-diff`, and check each one on its own:
 
-We haven't done any of this yet.
+    git rebase main -x 'zig fmt --check src/ &&
+        zig build -Demit-macos-app=false &&
+        zig build test -Demit-macos-app=false -Dtest-filter=config \
+            -Dtest-filter=renderer -Dtest-filter=savingPower \
+            -Dtest-filter=termio'
 
-## Crash Reports
+Then build the app, run the feature benchmark with `--check` (see
+[BENCHMARK.md](BENCHMARK.md)). If the numbers changed, update RESULTS.md, rerun its
+"Known shaders" and update "What it saves" above.
 
-Ghostty has a built-in crash reporter that will generate and save crash
-reports to disk. The crash reports are saved to the `$XDG_STATE_HOME/ghostty/crash`
-directory. If `$XDG_STATE_HOME` is not set, the default is `~/.local/state`.
-**Crash reports are _not_ automatically sent anywhere off your machine.**
+The checks fill `.zig-cache` fast (93 GB once). It only holds build output, so
+delete it when it grows. Keep `zig-out/share`, which the Xcode project copies
+from.
 
-Crash reports are only generated the next time Ghostty is started after a
-crash. If Ghostty crashes and you want to generate a crash report, you must
-restart Ghostty at least once. You should see a message in the log that a
-crash report was generated.
-
-> [!NOTE]
->
-> Use the `ghostty +crash-report` CLI command to get a list of available crash
-> reports. A future version of Ghostty will make the contents of the crash
-> reports more easily viewable through the CLI and GUI.
-
-Crash reports end in the `.ghosttycrash` extension. The crash reports are in
-[Sentry envelope format](https://develop.sentry.dev/sdk/envelopes/). You can
-upload these to your own Sentry account to view their contents, but the format
-is also publicly documented so any other available tools can also be used.
-The `ghostty +crash-report` CLI command can be used to list any crash reports.
-A future version of Ghostty will show you the contents of the crash report
-directly in the terminal.
-
-To send the crash report to the Ghostty project, you can use the following
-CLI command using the [Sentry CLI](https://docs.sentry.io/cli/installation/):
-
-```shell-session
-SENTRY_DSN=https://e914ee84fd895c4fe324afa3e53dac76@o4507352570920960.ingest.us.sentry.io/4507850923638784 sentry-cli send-envelope --raw <path to ghostty crash>
-```
-
-> [!WARNING]
->
-> The crash report can contain sensitive information. The report doesn't
-> purposely contain sensitive information, but it does contain the full
-> stack memory of each thread at the time of the crash. This information
-> is used to rebuild the stack trace but can also contain sensitive data
-> depending on when the crash occurred.
+</details>
